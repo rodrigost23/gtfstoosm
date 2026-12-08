@@ -100,6 +100,9 @@ class OSMRelationBuilder:
         self.new_stops: list[OSMNode] = []
         # Existing platforms (nodes or ways) that got GTFS tags and go in <modify>
         self.modified_stops: list[OSMNode | OSMWay] = []
+        # (min_lat, min_lon, max_lat, max_lon) of the stops of every variant of a
+        # ref, so the lookup of existing relations covers the line and not the city
+        self._route_extent: dict[str, tuple[float, float, float, float]] = {}
         self.search_radius: float = search_radius
         self.route_direction: bool = route_direction
         self.route_ref_pattern: str | None = route_ref_pattern
@@ -276,8 +279,9 @@ class OSMRelationBuilder:
             # default to be gentle on the public mirrors.
             def _lookup(row: dict) -> dict:
                 name = f"Route {row['route_short_name']} {row['route_long_name']}".strip()
+                ref = str(row["route_short_name"])
                 return self._find_existing_routes(
-                    str(row["route_short_name"]), name, bbox, str(row["route_id"])
+                    ref, name, self._route_bbox(ref, bbox), str(row["route_id"])
                 )
 
             lookup_progress = Progress(
@@ -519,7 +523,10 @@ class OSMRelationBuilder:
             for trip_sequence in trip_sequences:
                 # Get the stop locations (with lat and long)
                 stop_locations = self._get_stop_locations(trip_sequence.stops, stops_table)
-                
+                self._note_route_extent(
+                    str(route_info.get("route_short_name", "")), stop_locations
+                )
+
                 # Fetch route ways using Valhalla
                 osm_way_ids = []
                 if not self.exclude_routes:
@@ -852,6 +859,50 @@ class OSMRelationBuilder:
             stops_stats["max_lon"][0] + lon_buffer,
         )
 
+    # An existing relation is found if any of its members falls in the box, so
+    # the margin only has to cover a line mapped a bit past the GTFS terminals
+    ROUTE_BBOX_MARGIN_M = 1000.0
+
+    def _note_route_extent(self, ref: str, stop_locations: pl.DataFrame) -> None:
+        """Grow the extent of `ref` with the stops of one variant."""
+        if not ref or stop_locations.is_empty():
+            return
+        lat = stop_locations["lat"].cast(pl.Float64)
+        lon = stop_locations["lon"].cast(pl.Float64)
+        new = (
+            float(lat.min()),  # type: ignore[arg-type]
+            float(lon.min()),  # type: ignore[arg-type]
+            float(lat.max()),  # type: ignore[arg-type]
+            float(lon.max()),  # type: ignore[arg-type]
+        )
+        old = self._route_extent.get(ref)
+        if old is not None:
+            new = (
+                min(old[0], new[0]), min(old[1], new[1]),
+                max(old[2], new[2]), max(old[3], new[3]),
+            )
+        self._route_extent[ref] = new
+
+    def _route_bbox(
+        self, ref: str, fallback: tuple[float, float, float, float]
+    ) -> tuple[float, float, float, float]:
+        """Box around the stops of a line (plus margin), or `fallback` if unknown."""
+        extent = self._route_extent.get(ref)
+        if extent is None:
+            return fallback
+        min_lat, min_lon, max_lat, max_lon = extent
+        lat_buffer = self.ROUTE_BBOX_MARGIN_M / 111000.0
+        mid_lat = (min_lat + max_lat) / 2
+        lon_buffer = self.ROUTE_BBOX_MARGIN_M / (
+            111000.0 * max(abs(math.cos(math.radians(mid_lat))), 0.01)
+        )
+        return (
+            min_lat - lat_buffer,
+            min_lon - lon_buffer,
+            max_lat + lat_buffer,
+            max_lon + lon_buffer,
+        )
+
     PLATFORM_ROLES = ("platform", "platform_entry_only", "platform_exit_only")
 
     @staticmethod
@@ -953,7 +1004,7 @@ class OSMRelationBuilder:
         # Build query searching by ref OR gtfs:route_id
         # We also look for route_masters directly by ref/id
         query = f"""
-        [out:json][timeout:30];
+        [out:json][timeout:60];
         (
           rel["type"="route"]["route"="bus"]["ref"="{ref}"]({s},{w},{n},{e});
           rel["type"="route_master"]["ref"="{ref}"]({s},{w},{n},{e});
@@ -981,7 +1032,7 @@ class OSMRelationBuilder:
         # "Nothing found" and "could not ask" are different: when every mirror
         # fails we stop, otherwise the route would be created again as a new relation.
         try:
-            elements = overpass.query(query)["elements"]
+            elements = overpass.query(query, timeout=60)["elements"]
         except (overpass.OverpassError, KeyError) as e:
             raise overpass.OverpassError(
                 f"Could not fetch the existing relations of route '{ref}' from Overpass, "

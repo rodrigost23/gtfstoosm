@@ -51,6 +51,48 @@ def _four_variants():
     ]
 
 
+class TestLookupBox:
+    """The lookup of existing relations covers the line, not the whole feed."""
+
+    FEED = (-23.1, -43.9, -22.7, -43.1)
+
+    @staticmethod
+    def _stops(*points):
+        import polars as pl
+
+        return pl.DataFrame({"lat": [p[0] for p in points], "lon": [p[1] for p in points]})
+
+    def test_unknown_ref_falls_back_to_the_feed_box(self):
+        assert OSMRelationBuilder()._route_bbox("11", self.FEED) == self.FEED
+
+    def test_box_covers_all_variants_of_the_ref_with_a_margin(self):
+        b = OSMRelationBuilder()
+        b._note_route_extent("11", self._stops((-22.90, -43.68), (-22.88, -43.62)))
+        b._note_route_extent("11", self._stops((-22.95, -43.70), (-22.89, -43.60)))
+        s, w, n, e = b._route_bbox("11", self.FEED)
+        # the stops span lat -22.95..-22.88 and lon -43.70..-43.60, plus ~1 km
+        assert s < -22.95 and n > -22.88 and w < -43.70 and e > -43.60
+        assert -22.97 < s and n < -22.86 and -43.72 < w and e < -43.58
+        # and it is far smaller than the feed
+        assert (n - s) < (self.FEED[2] - self.FEED[0]) / 2
+
+    def test_other_refs_do_not_share_the_box(self):
+        b = OSMRelationBuilder()
+        b._note_route_extent("11", self._stops((-22.9, -43.6)))
+        assert b._route_bbox("12", self.FEED) == self.FEED
+
+    def test_lookup_query_uses_that_box_and_a_60s_timeout(self):
+        from unittest.mock import patch
+
+        b = OSMRelationBuilder()
+        box = (-22.95, -43.7, -22.88, -43.6)
+        with patch("gtfstoosm.overpass.query", return_value={"elements": []}) as q:
+            b._find_existing_routes("11", "n", box, "R11")
+        assert "(-22.95,-43.7,-22.88,-43.6)" in q.call_args.args[0]
+        assert "[timeout:60]" in q.call_args.args[0]
+        assert q.call_args.kwargs["timeout"] == 60
+
+
 class TestDirectionAndContent:
     def test_each_direction_gets_the_relation_of_its_own_direction(self):
         got = _assign(_four_variants(), [GO(), BACK()])
