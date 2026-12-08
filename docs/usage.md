@@ -73,7 +73,8 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
   - Stations (`public_transport=station`, `amenity=bus_station`) are terminal buildings and
     are never matched
   - If Overpass cannot be reached (every mirror failed) the run stops with an error instead of
-    treating it as "no stops found"
+    treating it as "no stops found". The same goes for looking up the relations that already
+    exist in OSM: a failed lookup aborts, it never turns the route into a new relation
 
 #### Route Options
 

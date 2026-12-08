@@ -190,3 +190,35 @@ class TestBuildMastersQueryCount:
         ) as per_route:
             builder.build_route_masters(self._gtfs(refs))
         assert per_route.call_count == 3
+
+    def test_failing_relation_lookup_aborts_instead_of_creating_a_new_route(self):
+        # "could not ask Overpass" is not "the route does not exist"
+        builder = self._builder(["608"])
+        with patch("gtfstoosm.overpass.requests.post", side_effect=TimeoutError("t")):
+            with pytest.raises(overpass.OverpassError, match="route '608'.*aborting"):
+                builder.build_route_masters(self._gtfs(["608"]))
+        # nothing was turned into a new route_master
+        assert not any(r.tags.get("route_master") for r in builder.relations)
+
+    def test_one_failing_lookup_among_many_aborts_the_run(self):
+        refs = ["1", "2", "3"]
+        builder = self._builder(refs)
+
+        def lookup(self, ref, name, bbox, gtfs_route_id=None):
+            if ref == "2":
+                raise overpass.OverpassError("all mirrors down")
+            return {"master": None, "routes": []}
+
+        with patch.object(
+            OSMRelationBuilder,
+            "_fetch_existing_index",
+            side_effect=overpass.OverpassError("bulk down"),
+        ), patch.object(OSMRelationBuilder, "_find_existing_routes", lookup):
+            with pytest.raises(overpass.OverpassError, match="all mirrors down"):
+                builder.build_route_masters(self._gtfs(refs))
+
+    def test_a_lookup_that_answers_with_no_relations_still_creates_the_route(self):
+        builder = self._builder(["608"])
+        with patch("gtfstoosm.overpass.requests.post", return_value=_resp()):
+            builder.build_route_masters(self._gtfs(["608"]))
+        assert any(r.tags.get("route_master") for r in builder.relations)

@@ -291,10 +291,13 @@ class OSMRelationBuilder:
                 for future in as_completed(futures):
                     try:
                         prefetched[futures[future]] = future.result()
-                    except Exception as e:
-                        logger.warning(
-                            f"Overpass lookup failed for {futures[future]}: {e}"
-                        )
+                    except Exception:
+                        # Without the existing relations the run would create
+                        # duplicates of routes already in OSM: stop at the first failure
+                        for pending in futures:
+                            pending.cancel()
+                        lookup_progress.close()
+                        raise
                     lookup_progress.update()
             lookup_progress.close()
 
@@ -956,11 +959,15 @@ class OSMRelationBuilder:
 
         logger.debug(f"Overpass query for existing routes (ref={ref}, id={gtfs_route_id}):\n{query}")
 
+        # "Nothing found" and "could not ask" are different: when every mirror
+        # fails we stop, otherwise the route would be created again as a new relation.
         try:
             elements = overpass.query(query)["elements"]
         except (overpass.OverpassError, KeyError) as e:
-            logger.warning(f"Error searching for existing routes (ref={ref}): {e}")
-            return {"master": None, "routes": []}
+            raise overpass.OverpassError(
+                f"Could not fetch the existing relations of route '{ref}' from Overpass, "
+                f"aborting: {e}"
+            ) from e
 
         logger.debug(f"Overpass returned {len(elements)} elements")
         return self._match_existing(
