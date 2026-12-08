@@ -386,117 +386,44 @@ class OSMRelationBuilder:
             # Identify all variants that belong to this master (same ref)
             master_variants = [r for r in self.relations if r.tags.get("type") == "route" and r.tags.get("ref") == route_ref]
             
+            # Pair variants with existing relations all at once (best pair first),
+            # so two variants never claim the same relation and opposite
+            # directions are never paired.
+            assignments = self._assign_existing_routes(
+                master_variants, available_existing, gtfs_route_id
+            )
+
             for route in master_variants:
                 logger.debug(f"Attempting to match GTFS route '{route.tags.get('name')}' (shape_id: {route.tags.get('gtfs:shape_id')})")
-                # If we have existing sub-routes, try to match by name or gtfs:route_id or gtfs:shape_id
-                match = None
-                if available_existing:
-                    # 1. Match by gtfs:shape_id
-                    match = next(
-                        (
-                            r
-                            for r in available_existing
-                            if r.tags.get("gtfs:shape_id")
-                            == route.tags.get("gtfs:shape_id")
-                        ),
-                        None,
+                match = assignments.get(id(route))
+                if not match:
+                    logger.debug("  No match found among existing OSM relations")
+                else:
+                    logger.info(
+                        f"Matching GTFS route '{route.tags.get('name')}' to existing OSM relation {match.id}"
                     )
-                    if match:
-                        logger.debug(f"  Matched by gtfs:shape_id: {match.id}")
+                    # Update existing relation with GTFS identity metadata
+                    # but KEEP the GTFS-generated member list (GTFS Truth)
+                    route.id = match.id
+                    route.version = match.version
+                    route.changeset = match.changeset
+                    route.timestamp = match.timestamp
+                    route.user = match.user
+                    route.uid = match.uid
 
-                    if not match:
-                        # 2. Match by gtfs:route_id
-                        match = next(
-                            (
-                                r
-                                for r in available_existing
-                                if r.tags.get("gtfs:route_id")
-                                == gtfs_route_id
-                            ),
-                            None,
-                        )
-                        if match:
-                            logger.debug(f"  Matched by gtfs:route_id: {match.id}")
+                    # Store original state for functional comparison
+                    route.original_tags = match.tags.copy()
+                    route.original_members = match.members.copy()
 
-                    if not match:
-                        # 3. Match by name
-                        match = next(
-                            (
-                                r
-                                for r in available_existing
-                                if r.tags.get("name")
-                                == route.tags.get("name")
-                            ),
-                            None,
-                        )
-                        if match:
-                            logger.debug(f"  Matched by exact name: {match.id}")
-                    
-                    if not match:
-                        # 4. Match by shape_id prefix
-                        match = next(
-                            (
-                                r
-                                for r in available_existing
-                                if str(
-                                    r.tags.get("gtfs:shape_id", "")
-                                ).startswith(gtfs_route_id)
-                            ),
-                            None,
-                        )
-                        if match:
-                            logger.debug(f"  Matched by shape_id prefix: {match.id}")
+                    # Use Faithful Editor merging strategy for tags
+                    route.tags = self._merge_tags(match.tags, route.tags)
 
-                    if not match and self.tags_only:
-                        # 5. Match by from/to (relations mapped by hand rarely
-                        # carry gtfs:* tags or the exact generated name)
-                        match = next(
-                            (
-                                r
-                                for r in available_existing
-                                if r.tags.get("from")
-                                and r.tags.get("to")
-                                and r.tags["from"].casefold()
-                                == route.tags.get("from", "").casefold()
-                                and r.tags["to"].casefold()
-                                == route.tags.get("to", "").casefold()
-                            ),
-                            None,
-                        )
-                        if match:
-                            logger.debug(f"  Matched by from/to: {match.id}")
+                    if self.tags_only:
+                        # Keep the route's members exactly as they are in OSM
+                        route.members = match.members.copy()
 
-                    if not match:
-                        logger.debug("  No match found among existing OSM relations")
-
-                    if match:
-                        logger.info(
-                            f"Matching GTFS route '{route.tags.get('name')}' to existing OSM relation {match.id}"
-                        )
-                        # Update existing relation with GTFS identity metadata
-                        # but KEEP the GTFS-generated member list (GTFS Truth)
-                        route.id = match.id
-                        route.version = match.version
-                        route.changeset = match.changeset
-                        route.timestamp = match.timestamp
-                        route.user = match.user
-                        route.uid = match.uid
-                        
-                        # Store original state for functional comparison
-                        route.original_tags = match.tags.copy()
-                        route.original_members = match.members.copy()
-                        
-                        # Use Faithful Editor merging strategy for tags
-                        route.tags = self._merge_tags(match.tags, route.tags)
-
-                        if self.tags_only:
-                            # Keep the route's members exactly as they are in OSM
-                            route.members = match.members.copy()
-
-                        # Always force conflict to version="1" when matching existing relations
-                        route.force_conflict = (self.merge_strategy == "conflict")
-                        
-                        available_existing.remove(match)
+                    # Always force conflict to version="1" when matching existing relations
+                    route.force_conflict = (self.merge_strategy == "conflict")
 
                 # Only add as member if not already present (never in tags-only mode:
                 # an existing master keeps its members, a new one is not emitted)
@@ -924,6 +851,98 @@ class OSMRelationBuilder:
             stops_stats["max_lat"][0] + lat_buffer,
             stops_stats["max_lon"][0] + lon_buffer,
         )
+
+    PLATFORM_ROLES = ("platform", "platform_entry_only", "platform_exit_only")
+
+    @staticmethod
+    def _loosely_same(a: str | None, b: str | None) -> bool:
+        """Terminal names differ in detail ("Alvorada" vs "Terminal Alvorada :: A16")."""
+        a, b = (a or "").strip().casefold(), (b or "").strip().casefold()
+        return bool(a) and bool(b) and (a == b or a in b or b in a)
+
+    def _route_affinity(self, route: OSMRelation, existing: OSMRelation) -> float | None:
+        """How likely `existing` (OSM) is the same line variant as `route` (GTFS).
+
+        None means the two run in opposite directions and must never be paired.
+        0 means no evidence either way; higher means more shared stops (Jaccard)
+        plus a bonus when from/to agree. Express and local services of one
+        line share most stops, so the variant with the larger overlap wins.
+        """
+        mine = [
+            (m.type, m.ref) for m in route.members if m.role in self.PLATFORM_ROLES
+        ]
+        theirs = [
+            (m.type, m.ref) for m in existing.members if m.role in self.PLATFORM_ROLES
+        ]
+        score = 0.0
+        if mine and theirs:
+            position = {}
+            for i, key in enumerate(theirs):
+                position.setdefault(key, i)
+            shared = [position[key] for key in mine if key in position]
+            # the stops they share, visited in the opposite order = opposite direction
+            ahead = sum(b > a for a, b in zip(shared, shared[1:]))
+            behind = sum(b < a for a, b in zip(shared, shared[1:]))
+            if behind > ahead:
+                return None
+            score = len(set(mine) & set(theirs)) / len(set(mine) | set(theirs))
+
+        r_from, r_to = route.tags.get("from"), route.tags.get("to")
+        e_from, e_to = existing.tags.get("from"), existing.tags.get("to")
+        straight = self._loosely_same(r_from, e_from) and self._loosely_same(r_to, e_to)
+        swapped = self._loosely_same(r_from, e_to) and self._loosely_same(r_to, e_from)
+        if swapped and not straight:
+            return None
+        return score + (0.5 if straight else 0.0)
+
+    def _assign_existing_routes(
+        self,
+        routes: list[OSMRelation],
+        candidates: list[OSMRelation],
+        gtfs_route_id: str,
+    ) -> dict[int, OSMRelation]:
+        """Pair each GTFS variant with at most one existing OSM relation.
+
+        All the variants of a route share gtfs:route_id and a similar name, so
+        those only count as a last resort; the pairs are made by the same
+        gtfs:shape_id first, then by the best stop overlap and direction.
+        Variants left without a pair become new relations.
+        """
+        pairs: list[tuple[float, int, int]] = []
+        for i, route in enumerate(routes):
+            shape = route.tags.get("gtfs:shape_id")
+            for j, existing in enumerate(candidates):
+                if shape and existing.tags.get("gtfs:shape_id") == shape:
+                    pairs.append((10.0, i, j))
+                    continue
+                score = self._route_affinity(route, existing)
+                if score is None:
+                    continue
+                if score == 0:
+                    # no stops or from/to to compare: only the weak identity tags
+                    weak = (
+                        existing.tags.get("gtfs:route_id") == gtfs_route_id
+                        or existing.tags.get("name") == route.tags.get("name")
+                        or str(existing.tags.get("gtfs:shape_id", "")).startswith(
+                            gtfs_route_id
+                        )
+                    )
+                    if not weak:
+                        continue
+                    score = 0.01
+                pairs.append((score, i, j))
+
+        assignments: dict[int, OSMRelation] = {}
+        taken: set[int] = set()
+        for score, i, j in sorted(pairs, key=lambda p: -p[0]):
+            if id(routes[i]) in assignments or j in taken:
+                continue
+            logger.debug(
+                f"  '{routes[i].tags.get('gtfs:shape_id')}' -> {candidates[j].id} (score {score:.2f})"
+            )
+            assignments[id(routes[i])] = candidates[j]
+            taken.add(j)
+        return assignments
 
     def _find_existing_routes(
         self, ref: str, name: str, bbox: tuple[float, float, float, float], gtfs_route_id: str | None = None
