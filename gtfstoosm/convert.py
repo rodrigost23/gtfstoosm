@@ -7,15 +7,27 @@ converting it to OSM relations that can be imported into OpenStreetMap.
 
 import logging
 import math
+import os
 import random
+import re
 import time
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import polars as pl
 import requests
 
+from gtfstoosm import overpass
 from gtfstoosm.gtfs import GTFSFeed
-from gtfstoosm.osm import OSMElement, OSMNode, OSMRelation, RelationMember
+from gtfstoosm.osm import OSMElement, OSMNode, OSMRelation, OSMWay, RelationMember
+from gtfstoosm.schedule import (
+    DAY_ORDER,
+    DayData,
+    build_schedule_tags,
+    parse_minutes,
+)
 from gtfstoosm.utils import (
+    Progress,
     Trip,
     calculate_direction,
     deduplicate_trips,
@@ -26,13 +38,34 @@ from gtfstoosm.utils import (
 logger = logging.getLogger(__name__)
 
 
+def _element_to_relation(el: dict) -> OSMRelation:
+    """Create an OSMRelation (with its original state captured) from an Overpass element."""
+    tags = {str(k): str(v) for k, v in el.get("tags", {}).items()}
+    rel = OSMRelation(
+        id=el["id"],
+        version=el.get("version", 1),
+        changeset=el.get("changeset"),
+        timestamp=el.get("timestamp"),
+        user=el.get("user"),
+        uid=el.get("uid"),
+        tags=tags,
+    )
+    # Capture original state from Overpass for functional comparison
+    rel.original_tags = tags.copy()
+    for member in el.get("members", []):
+        rel.add_member(member["type"], member["ref"], member.get("role", ""))
+    rel.original_members = [
+        RelationMember(type=m.type, ref=m.ref, role=m.role) for m in rel.members
+    ]
+    return rel
+
+
 class OSMRelationBuilder:
     """Class for building OSM relations from GTFS data."""
 
-    OVERPASS_URL = "https://overpass-api.de/api/interpreter"
-    # OVERPASS_URL = "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
-    # OVERPASS_URL = "https://overpass.private.coffee/api/interpreter"
     USER_AGENT = "gtfstoosm/1.0 (https://github.com/whubsch/gtfstoosm)"
+    # Above this many routes, existing relations come from one bulk Overpass query
+    BULK_QUERY_MIN_ROUTES = 15
 
     def __init__(
         self,
@@ -46,9 +79,16 @@ class OSMRelationBuilder:
         route_ref_pattern: str | None = None,
         relation_tags: dict[str, str] | None = None,
         merge_strategy: str = "conflict",
+        tags_only: bool = False,
+        jobs: int = 2,
+        show_progress: bool = False,
+        split: int | None = None,
     ):
         """
         Initialize the OSM relation builder.
+
+        When ``tags_only`` is set, no stops or ways are processed. Only relations
+        that already exist in OSM are updated (tags only); their members are kept.
         """
         self.exclude_stops: bool = exclude_stops
         self.exclude_routes: bool = exclude_routes
@@ -58,12 +98,25 @@ class OSMRelationBuilder:
         self.relations: list[OSMRelation] = []
         self.nodes: list[OSMNode] = []
         self.new_stops: list[OSMNode] = []
-        self.modified_nodes: list[OSMNode] = []
+        # Existing platforms (nodes or ways) that got GTFS tags and go in <modify>
+        self.modified_stops: list[OSMNode | OSMWay] = []
         self.search_radius: float = search_radius
         self.route_direction: bool = route_direction
         self.route_ref_pattern: str | None = route_ref_pattern
         self.relation_tags: dict[str, str] | None = relation_tags
         self.merge_strategy: str = merge_strategy
+        self.tags_only: bool = tags_only
+        self.jobs: int = max(1, jobs)
+        self.show_progress: bool = show_progress
+        self.split: int | None = split
+        # Per-run caches so big lazy CSVs are scanned once, not once per trip
+        self._trip_times_cache: tuple[int, dict] | None = None
+        self._variant_trips_cache: tuple[int, dict] | None = None
+        self._freq_cache: tuple[int, dict] | None = None
+        if tags_only:
+            self.exclude_stops = True
+            self.exclude_routes = True
+            self.add_missing_stops = False
 
     def __str__(self) -> str:
         # Exclude None values and internal collections
@@ -129,6 +182,20 @@ class OSMRelationBuilder:
             "interval:conditional",
         }
 
+        if self.tags_only:
+            # Tags-only mode refreshes only what GTFS actually computed, key by
+            # key, and never deletes a tag: a schedule tag that GTFS did not
+            # produce (e.g. a hand-mapped interval) stays as it is.
+            # operator is NOT overwritten: GTFS gives the agency, which is
+            # usually the network, not the company that runs the line.
+            always_overwrite = always_overwrite | {
+                "network",
+                "colour",
+                "opening_hours",
+                "interval",
+                "interval:conditional",
+            }
+
         for k, v in gtfs_tags.items():
             if k in always_overwrite:
                 merged[k] = v
@@ -152,7 +219,12 @@ class OSMRelationBuilder:
         bbox = self._get_bbox(gtfs_data["stops"])
 
         # Get unique route short names that have been processed as variants
-        made_refs = {variant.tags["ref"] for variant in self.relations if variant.tags.get("type") == "route"}
+        # Routes without a route_short_name have no "ref" tag and can't be grouped
+        made_refs = {
+            variant.tags["ref"]
+            for variant in self.relations
+            if variant.tags.get("type") == "route" and variant.tags.get("ref")
+        }
         
         # Filter routes and ensure uniqueness by route_short_name (ref)
         # Handle both DF and LF
@@ -171,14 +243,69 @@ class OSMRelationBuilder:
                 .unique(subset=["route_short_name"])
             )
 
-        for unique_route in unique_routes.iter_rows(named=True):
+        route_rows = list(unique_routes.iter_rows(named=True))
+
+        prefetched: dict[str, dict] = {}
+
+        # One Overpass query for every existing relation in the feed area; the
+        # per-route matching then happens in memory.
+        osm_types = {
+            self._get_osm_route_type(row.get("route_type", 3)) for row in route_rows
+        }
+        bulk_index = None
+        # The bulk query downloads every route relation in the feed's bbox
+        # (all of Rio: ~2400 relations), which public mirrors often answer with
+        # 502/504. Only worth it when many routes are being processed; for a
+        # handful, small per-route queries (filtered by ref / gtfs:route_id) are
+        # far lighter.
+        if len(route_rows) > self.BULK_QUERY_MIN_ROUTES:
+            try:
+                bulk_index = self._fetch_existing_index(bbox, osm_types)
+            except Exception as e:
+                logger.warning(
+                    f"Bulk Overpass query failed ({e}); falling back to one query per route"
+                )
+
+        if bulk_index is not None:
+            for row in route_rows:
+                prefetched[str(row["route_short_name"])] = self._match_existing(
+                    bulk_index, str(row["route_short_name"]), str(row["route_id"])
+                )
+        else:
+            # Fallback: independent per-route queries, in parallel. Kept small by
+            # default to be gentle on the public mirrors.
+            def _lookup(row: dict) -> dict:
+                name = f"Route {row['route_short_name']} {row['route_long_name']}".strip()
+                return self._find_existing_routes(
+                    str(row["route_short_name"]), name, bbox, str(row["route_id"])
+                )
+
+            lookup_progress = Progress(
+                len(route_rows), "Overpass", enabled=self.show_progress
+            )
+            with ThreadPoolExecutor(max_workers=self.jobs) as pool:
+                futures = {
+                    pool.submit(_lookup, row): str(row["route_short_name"])
+                    for row in route_rows
+                }
+                for future in as_completed(futures):
+                    try:
+                        prefetched[futures[future]] = future.result()
+                    except Exception as e:
+                        logger.warning(
+                            f"Overpass lookup failed for {futures[future]}: {e}"
+                        )
+                    lookup_progress.update()
+            lookup_progress.close()
+
+        for unique_route in route_rows:
             route_ref = str(unique_route["route_short_name"])
             gtfs_route_id = str(unique_route["route_id"])
             master_name = f"Route {unique_route['route_short_name']} {unique_route['route_long_name']}".strip()
             osm_route_type = self._get_osm_route_type(unique_route.get("route_type", 3))
 
-            # Look for existing relations in OSM
-            existing = self._find_existing_routes(route_ref, master_name, bbox, gtfs_route_id)
+            # Existing relations in OSM (fetched above)
+            existing = prefetched.get(route_ref, {"master": None, "routes": []})
 
             route_master_tags = {
                 "type": "route_master",
@@ -241,7 +368,11 @@ class OSMRelationBuilder:
                 
                 # Use Faithful Editor merging strategy for tags
                 master.tags = self._merge_tags(existing["master"].tags, master.tags)
-                
+
+                if self.tags_only:
+                    # Keep the master's members exactly as they are in OSM
+                    master.members = existing["master"].members.copy()
+
                 # Always force conflict to version="1" when matching existing relations
                 master.force_conflict = (self.merge_strategy == "conflict")
 
@@ -313,6 +444,25 @@ class OSMRelationBuilder:
                         if match:
                             logger.debug(f"  Matched by shape_id prefix: {match.id}")
 
+                    if not match and self.tags_only:
+                        # 5. Match by from/to (relations mapped by hand rarely
+                        # carry gtfs:* tags or the exact generated name)
+                        match = next(
+                            (
+                                r
+                                for r in available_existing
+                                if r.tags.get("from")
+                                and r.tags.get("to")
+                                and r.tags["from"].casefold()
+                                == route.tags.get("from", "").casefold()
+                                and r.tags["to"].casefold()
+                                == route.tags.get("to", "").casefold()
+                            ),
+                            None,
+                        )
+                        if match:
+                            logger.debug(f"  Matched by from/to: {match.id}")
+
                     if not match:
                         logger.debug("  No match found among existing OSM relations")
 
@@ -335,14 +485,21 @@ class OSMRelationBuilder:
                         
                         # Use Faithful Editor merging strategy for tags
                         route.tags = self._merge_tags(match.tags, route.tags)
-                        
+
+                        if self.tags_only:
+                            # Keep the route's members exactly as they are in OSM
+                            route.members = match.members.copy()
+
                         # Always force conflict to version="1" when matching existing relations
                         route.force_conflict = (self.merge_strategy == "conflict")
                         
                         available_existing.remove(match)
 
-                # Only add as member if not already present
-                if not any(m.type == "relation" and m.ref == route.id for m in master.members):
+                # Only add as member if not already present (never in tags-only mode:
+                # an existing master keeps its members, a new one is not emitted)
+                if not self.tags_only and not any(
+                    m.type == "relation" and m.ref == route.id for m in master.members
+                ):
                     master.add_member(osm_type="relation", ref=route.id)
 
             self.relations.append(master)
@@ -400,7 +557,9 @@ class OSMRelationBuilder:
         )
 
         # Process all routes at once instead of looping
-        for route_data in route_trip_stops.group_by("route_id"):
+        route_groups = list(route_trip_stops.group_by("route_id"))
+        progress = Progress(len(route_groups), "Routes", enabled=self.show_progress)
+        for route_data in progress.wrap(route_groups):
             route_ref = str(route_data[0][0])  # route_id
             route_trips_data = route_data[1]  # DataFrame for this route
 
@@ -524,8 +683,11 @@ class OSMRelationBuilder:
                     # Make sure the platform has the gtfs:stop_id so later matches can use it
                     stop_obj.tags["gtfs:stop_id"] = gtfs_stop_id
                     
+                    # A platform can be mapped as a node or as a way
                     relation.add_member(
-                        osm_type="node", ref=stop_obj.id, role="platform"
+                        osm_type="way" if isinstance(stop_obj, OSMWay) else "node",
+                        ref=stop_obj.id,
+                        role="platform",
                     )
 
                 # Add ways as members
@@ -534,14 +696,91 @@ class OSMRelationBuilder:
 
                 self.relations.append(relation)
 
+    def _get_trip_times(
+        self, stop_times: pl.DataFrame | pl.LazyFrame
+    ) -> dict[str, tuple[str | None, str | None]]:
+        """
+        Map trip_id -> (first departure_time, last arrival_time) for trips that
+        have at least two stop_times. Computed in a single pass over stop_times
+        and cached, instead of re-reading the CSV for every trip.
+        """
+        key = id(stop_times)
+        if self._trip_times_cache is None or self._trip_times_cache[0] != key:
+            logger.info("Indexing trip start/end times (single pass over stop_times)")
+            st_lf = stop_times if isinstance(stop_times, pl.LazyFrame) else stop_times.lazy()
+            seq = pl.col("stop_sequence").cast(pl.Int64)
+            df = (
+                st_lf.group_by(pl.col("trip_id").cast(pl.Utf8))
+                .agg(
+                    pl.col("departure_time").sort_by(seq).first().alias("first_dep"),
+                    pl.col("arrival_time").sort_by(seq).last().alias("last_arr"),
+                    pl.len().alias("n"),
+                )
+                .filter(pl.col("n") >= 2)
+                .collect(engine="streaming")
+            )
+            times = {
+                tid: (dep, arr)
+                for tid, dep, arr in zip(
+                    df["trip_id"], df["first_dep"], df["last_arr"], strict=True
+                )
+            }
+            self._trip_times_cache = (key, times)
+        return self._trip_times_cache[1]
+
+    def _get_variant_trips(
+        self, trips: pl.DataFrame | pl.LazyFrame, route_id: str | int, shape_id: str | int
+    ) -> pl.DataFrame:
+        """Trips of one (route_id, shape_id) variant, from an in-memory index."""
+        key = id(trips)
+        if self._variant_trips_cache is None or self._variant_trips_cache[0] != key:
+            t_df = trips if isinstance(trips, pl.DataFrame) else trips.collect()
+            groups = t_df.with_columns(
+                pl.col("route_id").cast(pl.Utf8).alias("_rid"),
+                pl.col("shape_id").cast(pl.Utf8).alias("_sid"),
+            ).partition_by(["_rid", "_sid"], as_dict=True, include_key=False)
+            self._variant_trips_cache = (
+                key,
+                {(str(k[0]), str(k[1])): g for k, g in groups.items()},
+            )
+        empty = self._variant_trips_cache[1].get((str(route_id), str(shape_id)))
+        return empty if empty is not None else pl.DataFrame()
+
+    def _get_frequency_windows(
+        self, frequencies: pl.DataFrame | pl.LazyFrame | None
+    ) -> dict[str, list[tuple[int, int, int]]]:
+        """Map trip_id -> [(start_min, end_min, headway_min)] from frequencies.txt."""
+        if frequencies is None:
+            return {}
+        key = id(frequencies)
+        if self._freq_cache is None or self._freq_cache[0] != key:
+            freq_data = (
+                frequencies
+                if isinstance(frequencies, pl.DataFrame)
+                else frequencies.collect()
+            )
+            windows: dict[str, list[tuple[int, int, int]]] = {}
+            for row in freq_data.iter_rows(named=True):
+                start = parse_minutes(row.get("start_time"))
+                end = parse_minutes(row.get("end_time"))
+                try:
+                    headway = int(row["headway_secs"]) // 60
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if start is None or end is None or headway <= 0:
+                    continue
+                windows.setdefault(str(row["trip_id"]), []).append(
+                    (start, end, headway)
+                )
+            self._freq_cache = (key, windows)
+        return self._freq_cache[1]
+
     def _calculate_duration(self, trip_id: str | int, stop_times: pl.DataFrame | pl.LazyFrame) -> str | None:
         """Calculate duration for a trip formatted as HH:MM."""
-        st_lf = stop_times if isinstance(stop_times, pl.LazyFrame) else stop_times.lazy()
-        trip_stops = st_lf.filter(pl.col("trip_id") == str(trip_id)).sort("stop_sequence").collect()
-        
-        if trip_stops.height >= 2:
-            first_time = trip_stops.head(1).select("departure_time").row(0)[0]
-            last_time = trip_stops.tail(1).select("arrival_time").row(0)[0]
+        times = self._get_trip_times(stop_times).get(str(trip_id))
+
+        if times is not None:
+            first_time, last_time = times
             if first_time and last_time:
                 try:
                     def parse_time(t: str) -> int:
@@ -567,11 +806,7 @@ class OSMRelationBuilder:
         frequencies: pl.DataFrame | pl.LazyFrame | None
     ) -> dict[str, str]:
         """Calculate interval and opening_hours tags based on trip variants and calendar."""
-        t_lf = trips if isinstance(trips, pl.LazyFrame) else trips.lazy()
-        variant_trips = t_lf.filter(
-            (pl.col("route_id").cast(pl.Utf8) == str(route_id)) &
-            (pl.col("shape_id").cast(pl.Utf8) == str(shape_id))
-        ).collect()
+        variant_trips = self._get_variant_trips(trips, route_id, shape_id)
 
         if variant_trips.is_empty():
             return {}
@@ -587,103 +822,52 @@ class OSMRelationBuilder:
                 "monday": "Mo", "tuesday": "Tu", "wednesday": "We",
                 "thursday": "Th", "friday": "Fr", "saturday": "Sa", "sunday": "Su"
             }
-            day_schedules = {day: [] for day in day_mapping.values()}
-            day_intervals = {day: [] for day in day_mapping.values()}
+            day_data = {day: DayData() for day in DAY_ORDER}
             
-            st_lf = stop_times if isinstance(stop_times, pl.LazyFrame) else stop_times.lazy()
-            freq_data = None
-            if frequencies is not None:
-                freq_data = frequencies if isinstance(frequencies, pl.DataFrame) else frequencies.collect()
+            trip_times = self._get_trip_times(stop_times)
+
+            # service_id -> active OSM days (first calendar row wins, as before)
+            active_by_service: dict = {}
+            for cal_row_data in cal_data.iter_rows(named=True):
+                sid_key = cal_row_data["service_id"]
+                if sid_key in active_by_service:
+                    continue
+                active_by_service[sid_key] = [
+                    osm_day
+                    for gtfs_day, osm_day in day_mapping.items()
+                    if cal_row_data.get(gtfs_day) == 1
+                ]
+
+            freq_windows_by_trip = self._get_frequency_windows(frequencies)
 
             for trip_row in variant_trips.iter_rows(named=True):
-                tid = trip_row["trip_id"]
-                sid = trip_row["service_id"]
-                
-                cal_row = cal_data.filter(pl.col("service_id") == sid)
-                active_days = []
-                if not cal_row.is_empty():
-                    cal_row_data = cal_row.row(0, named=True)
-                    for gtfs_day, osm_day in day_mapping.items():
-                        if cal_row_data.get(gtfs_day) == 1:
-                            active_days.append(osm_day)
+                tid = str(trip_row["trip_id"])
+                active_days = active_by_service.get(trip_row["service_id"], [])
                 if not active_days:
                     continue
-                    
-                t_stops = st_lf.filter(pl.col("trip_id") == tid).sort("stop_sequence").collect()
-                if t_stops.height >= 2:
-                    start_time = t_stops.head(1).select("departure_time").row(0)[0]
-                    end_time = t_stops.tail(1).select("arrival_time").row(0)[0]
-                    
-                    interval = None
-                    if freq_data is not None and not freq_data.is_empty():
-                        f_row = freq_data.filter(pl.col("trip_id") == tid)
-                        if not f_row.is_empty():
-                            h_secs = f_row.select("headway_secs").row(0)[0]
-                            interval = int(h_secs) // 60
-                    
-                    if start_time and end_time:
-                        def fmt(t):
-                            parts = t.split(":")
-                            return f"{int(parts[0]):02d}:{int(parts[1]):02d}"
-                        try:
-                            s_str = fmt(start_time)
-                            e_str = fmt(end_time)
-                            for d in active_days:
-                                day_schedules[d].append((s_str, e_str))
-                                if interval:
-                                    day_intervals[d].append(interval)
-                        except Exception:
-                            pass
+
+                times = trip_times.get(tid)
+                if times is None:
+                    continue
+                start = parse_minutes(times[0])
+                end = parse_minutes(times[1])
+                if start is None or end is None:
+                    continue
+
+                windows = freq_windows_by_trip.get(tid)
+                for day in active_days:
+                    data = day_data[day]
+                    if windows:
+                        # Frequency-based trip: stop_times is only a template,
+                        # so service runs for the window itself
+                        for w_start, w_end, headway in windows:
+                            data.spans.append((w_start, w_end))
+                            data.freq_windows.append((w_start, w_end, headway))
+                    else:
+                        data.spans.append((start, end))
+                        data.departures.append(start)
             
-            final_schedules = {}
-            for d, times in day_schedules.items():
-                if times:
-                    min_s = min(t[0] for t in times)
-                    max_e = max(t[1] for t in times)
-                    if int(max_e.split(":")[0]) >= 24:
-                        h = int(max_e.split(":")[0]) - 24
-                        m = max_e.split(":")[1]
-                        max_e = f"{h:02d}:{m}"
-                    if int(min_s.split(":")[0]) >= 24:
-                        h = int(min_s.split(":")[0]) - 24
-                        m = min_s.split(":")[1]
-                        min_s = f"{h:02d}:{m}"
-                        
-                    sch = f"{min_s}-{max_e}"
-                    interval = min(day_intervals[d]) if day_intervals[d] else None
-                    final_schedules[d] = {"time": sch, "interval": interval}
-                    
-            grouped_schedules = {}
-            for d, data in final_schedules.items():
-                key = (data["time"], data["interval"])
-                if key not in grouped_schedules:
-                    grouped_schedules[key] = []
-                grouped_schedules[key].append(d)
-                
-            oh_parts = []
-            cond_intervals = []
-            
-            for (time_str, interval), days in grouped_schedules.items():
-                day_str = ",".join(days)
-                if day_str == "Mo,Tu,We,Th,Fr":
-                    day_str = "Mo-Fr"
-                elif day_str == "Sa,Su":
-                    day_str = "Sa-Su"
-                elif day_str == "Mo,Tu,We,Th,Fr,Sa,Su":
-                    day_str = "Mo-Su"
-                    
-                oh_parts.append(f"{day_str} {time_str}")
-                if interval:
-                    cond_intervals.append(f"{interval} @ ({day_str} {time_str})")
-                    
-            if oh_parts:
-                tags["opening_hours"] = "; ".join(oh_parts)
-                
-            if cond_intervals:
-                if len(cond_intervals) == 1 and "Mo-Su" in cond_intervals[0]:
-                    tags["interval"] = str(list(grouped_schedules.keys())[0][1])
-                else:
-                    tags["interval:conditional"] = "; ".join(cond_intervals)
+            tags.update(build_schedule_tags(day_data))
         else:
             # Fallback to simple interval if no calendar is available
             trip_ids = variant_trips["trip_id"].to_list()
@@ -772,90 +956,173 @@ class OSMRelationBuilder:
 
         logger.debug(f"Overpass query for existing routes (ref={ref}, id={gtfs_route_id}):\n{query}")
 
-        max_retries = 3
-        retry_count = 0
+        try:
+            elements = overpass.query(query)["elements"]
+        except (overpass.OverpassError, KeyError) as e:
+            logger.warning(f"Error searching for existing routes (ref={ref}): {e}")
+            return {"master": None, "routes": []}
 
-        while retry_count <= max_retries:
-            try:
-                response = requests.post(
-                    self.OVERPASS_URL, data=query, headers={"User-Agent": self.USER_AGENT}
-                )
-                if response.status_code == 200:
-                    elements = response.json().get("elements", [])
-                    logger.debug(f"Overpass returned {len(elements)} elements")
+        logger.debug(f"Overpass returned {len(elements)} elements")
+        return self._match_existing(
+            self._index_elements(elements), ref, gtfs_route_id
+        )
 
-                    for el in elements:
-                        if el.get("type") == "relation":
-                            tags = el.get("tags", {})
-                            gtfs_tags = {k: v for k, v in tags.items() if k.startswith("gtfs:")}
-                            logger.debug(f"  Candidate Relation {el['id']}: ref={tags.get('ref')}, name={tags.get('name')}, gtfs_tags={gtfs_tags}")
+    @staticmethod
+    def _index_elements(elements: list[dict]) -> dict:
+        """Index raw Overpass relation elements for in-memory matching."""
+        index: dict = {
+            "routes": {},
+            "masters": {},
+            "routes_by_ref": {},
+            "routes_by_gid": {},
+            "masters_by_ref": {},
+            "masters_by_gid": {},
+        }
+        for el in elements:
+            if el.get("type") != "relation":
+                continue
+            tags = el.get("tags", {})
+            kind = tags.get("type")
+            if kind == "route":
+                bucket, by_ref, by_gid = "routes", "routes_by_ref", "routes_by_gid"
+            elif kind == "route_master":
+                bucket, by_ref, by_gid = "masters", "masters_by_ref", "masters_by_gid"
+            else:
+                continue
+            index[bucket][el["id"]] = el
+            if tags.get("ref"):
+                index[by_ref].setdefault(tags["ref"], []).append(el)
+            if tags.get("gtfs:route_id"):
+                index[by_gid].setdefault(tags["gtfs:route_id"], []).append(el)
+        return index
 
-                    # Helper to create OSMRelation from Overpass element
-                    def element_to_relation(el):
-                        tags = {str(k): str(v) for k, v in el.get("tags", {}).items()}
-                        rel = OSMRelation(
-                            id=el["id"],
-                            version=el.get("version", 1),
-                            changeset=el.get("changeset"),
-                            timestamp=el.get("timestamp"),
-                            user=el.get("user"),
-                            uid=el.get("uid"),
-                            tags=tags
-                        )
-                        # Capture original state from Overpass for functional comparison
-                        rel.original_tags = tags.copy()
-                        # We don't necessarily need the members here for matching,
-                        # but we store them if they exist in the response
-                        for member in el.get("members", []):
-                            rel.add_member(member["type"], member["ref"], member.get("role", ""))
-                        # Capture original members after they've been added
-                        rel.original_members = [
-                            RelationMember(type=m.type, ref=m.ref, role=m.role)
-                            for m in rel.members
-                        ]
-                        return rel
-
-                    master_el = next(
-                        (
-                            e
-                            for e in elements
-                            if e.get("tags", {}).get("type") == "route_master"
-                            and (e.get("tags", {}).get("gtfs:route_id") == gtfs_route_id or e.get("tags", {}).get("ref") == ref)
-                        ),
-                        None,
-                    )
-                    master = element_to_relation(master_el) if master_el else None
-
-                    routes = [
-                        element_to_relation(e)
-                        for e in elements
-                        if e.get("tags", {}).get("type") == "route"
-                    ]
-                    return {"master": master, "routes": routes}
-                
-                elif response.status_code in [429, 504]:
-                    retry_count += 1
-                    if retry_count <= max_retries:
-                        sleep_time = 5 * retry_count
-                        logger.warning(f"Overpass API error {response.status_code}. Retrying in {sleep_time}s... ({retry_count}/{max_retries})")
-                        time.sleep(sleep_time)
-                    else:
-                        logger.error(f"Overpass API error {response.status_code}. Max retries exceeded.")
-                        break
-                else:
-                    logger.warning(f"Overpass API error {response.status_code}")
-                    break
-
-            except Exception as e:
-                logger.warning(f"Error searching for existing routes: {e}")
-                break
-
-        return {"master": None, "routes": []}
-
-    def _apply_faithful_stop_tags(self, node: OSMNode, stop_row: dict) -> bool:
+    @staticmethod
+    def _match_existing(index: dict, ref: str, gtfs_route_id: str | None) -> dict:
         """
-        Apply GTFS tags to an OSM node using a selective merging strategy.
-        Returns True if the node was modified.
+        Pick the existing master and route relations for one GTFS route from an
+        index, mirroring what the per-route Overpass query returns: routes and
+        masters matching by ref or gtfs:route_id, plus the routes that are
+        members of those masters.
+        """
+        matched_masters: dict[int, dict] = {}
+        matched_routes: dict[int, dict] = {}
+
+        for el in index["masters_by_ref"].get(ref, []):
+            matched_masters[el["id"]] = el
+        for el in index["routes_by_ref"].get(ref, []):
+            matched_routes[el["id"]] = el
+        if gtfs_route_id:
+            for el in index["masters_by_gid"].get(gtfs_route_id, []):
+                matched_masters[el["id"]] = el
+            for el in index["routes_by_gid"].get(gtfs_route_id, []):
+                matched_routes[el["id"]] = el
+
+        # Variants that belong to a matched master are candidates too
+        for master_el in matched_masters.values():
+            for member in master_el.get("members", []):
+                child = index["routes"].get(member["ref"])
+                if member.get("type") == "relation" and child is not None:
+                    matched_routes.setdefault(child["id"], child)
+
+        master_el = next(iter(matched_masters.values()), None)
+        return {
+            "master": _element_to_relation(master_el) if master_el else None,
+            "routes": [_element_to_relation(el) for el in matched_routes.values()],
+        }
+
+    def _fetch_existing_index(
+        self,
+        bbox: tuple[float, float, float, float],
+        osm_route_types: set[str],
+    ) -> dict:
+        """
+        Fetch every existing route relation (and its masters) inside the feed's
+        bbox with a single Overpass query, so matching happens in memory instead
+        of one query per GTFS route.
+
+        Raises:
+            overpass.OverpassError: if every mirror failed
+        """
+        s, w, n, e = bbox
+        types = "|".join(sorted(re.escape(t) for t in osm_route_types)) or "bus"
+        query = f"""
+        [out:json][timeout:180];
+        rel["type"="route"]["route"~"^({types})$"]({s},{w},{n},{e})->.routes;
+        rel(br.routes)["type"="route_master"]->.masters;
+        (
+          .routes;
+          .masters;
+          rel(r.masters)["type"="route"];
+        );
+        out meta;
+        """
+        logger.info("Querying Overpass once for all existing route relations in the feed area")
+        logger.debug(f"Bulk Overpass query:\n{query}")
+        elements = overpass.query(query, timeout=200)["elements"]
+        logger.info(f"Overpass returned {len(elements)} relations")
+        return self._index_elements(elements)
+
+    @staticmethod
+    def _is_station(tags: dict[str, str]) -> bool:
+        """A terminal building: it is not a platform, so it never matches a stop."""
+        return (
+            tags.get("public_transport") == "station"
+            or tags.get("amenity") == "bus_station"
+        )
+
+    @staticmethod
+    def _describe(element: OSMNode | OSMWay) -> str:
+        return f"{'Way' if isinstance(element, OSMWay) else 'Node'} {element.id}"
+
+    def _distance_to(self, element: OSMNode | OSMWay, lat: float, lon: float) -> float:
+        """Metres from a point to a node, or to the nearest point of a way."""
+        if isinstance(element, OSMNode):
+            return self._calculate_distance(lat, lon, element.lat, element.lon)
+        return self._distance_to_polyline(element.geometry, lat, lon)
+
+    @staticmethod
+    def _distance_to_polyline(
+        points: Sequence[tuple[float, float]], lat: float, lon: float
+    ) -> float:
+        """
+        Metres from a point to the nearest point of a line, or 0 when the point is
+        inside a closed way (an area). Local equirectangular projection, which is
+        accurate to centimetres at platform scale.
+        """
+        if not points:
+            return float("inf")
+        m_per_deg = 111_320.0
+        cos_lat = math.cos(math.radians(lat))
+
+        def xy(p: tuple[float, float]) -> tuple[float, float]:
+            return ((p[1] - lon) * m_per_deg * cos_lat, (p[0] - lat) * m_per_deg)
+
+        pts = [xy(p) for p in points]
+        if len(pts) == 1:
+            return math.hypot(*pts[0])
+
+        best = float("inf")
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            dx, dy = bx - ax, by - ay
+            length2 = dx * dx + dy * dy
+            # the point is the origin, so its projection on the segment is -a.d / |d|^2
+            t = 0.0 if length2 == 0 else max(0.0, min(1.0, -(ax * dx + ay * dy) / length2))
+            best = min(best, math.hypot(ax + t * dx, ay + t * dy))
+
+        # a closed way is an area: inside it the stop is on the platform
+        if len(pts) >= 4 and points[0] == points[-1]:
+            inside = False
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                if (ay > 0) != (by > 0) and ax + (0 - ay) * (bx - ax) / (by - ay) > 0:
+                    inside = not inside
+            if inside:
+                return 0.0
+        return best
+
+    def _apply_faithful_stop_tags(self, node: OSMNode | OSMWay, stop_row: dict) -> bool:
+        """
+        Apply GTFS tags to an existing OSM platform (node or way) using a
+        selective merging strategy. Returns True if it was modified.
         """
         modified = False
 
@@ -872,9 +1139,11 @@ class OSMRelationBuilder:
             node.tags["public_transport"] = "platform"
             modified = True
 
+        # highway=bus_stop is for a node (the pole); a platform drawn as a way or
+        # area is tagged highway=platform. An existing highway/railway tag is kept.
         has_infrastructure_tag = any(k in ["highway", "railway"] for k in node.tags)
         if not has_infrastructure_tag:
-            node.tags["highway"] = "bus_stop"
+            node.tags["highway"] = "platform" if isinstance(node, OSMWay) else "bus_stop"
             modified = True
 
         if "name" not in node.tags:
@@ -885,9 +1154,10 @@ class OSMRelationBuilder:
 
     def _get_stop_objects(
         self, stops: pl.DataFrame, add_missing_stops: bool, max_distance: float = 5
-    ) -> list[OSMElement]:
+    ) -> list[OSMNode | OSMWay]:
         """
         Get OSM elements for stops by querying nearby bus stops from OpenStreetMap.
+        An existing platform can be a node or a way; a missing one becomes a new node.
 
         Args:
             stops: DataFrame containing stop information with lat, lon, name, and stop_id columns
@@ -899,7 +1169,7 @@ class OSMRelationBuilder:
         if stops.is_empty():
             return []
 
-        osm_elements: list[OSMElement] = []
+        osm_elements: list[OSMNode | OSMWay] = []
 
         # Calculate BBox from the stops with a buffer
         s, w, n, e = self._get_bbox(
@@ -909,169 +1179,150 @@ class OSMRelationBuilder:
             lon_col="lon"
         )
 
+        # Platforms can be mapped as a node or as a way (a line along the kerb or
+        # an area); `geom` gives the ways' points so distances are measured to the
+        # line itself. Stations (terminal buildings) are filtered out below.
         query = f"""
         [out:json][timeout:60];
         (
           node["highway"="bus_stop"]({s},{w},{n},{e});
           node["public_transport"="platform"]({s},{w},{n},{e});
+          way["highway"="bus_stop"]({s},{w},{n},{e});
+          way["public_transport"="platform"]({s},{w},{n},{e});
+          way["highway"="platform"]["bus"="yes"]({s},{w},{n},{e});
         );
-        out meta;
+        out meta geom;
         """
 
         logger.debug(f"Overpass query for stops in BBox:\n{query}")
 
-        max_retries = 3
-        retry_count = 0
+        logger.info("Querying Overpass API for stops in route BBox")
+        # Every mirror is tried once. If all fail we stop: carrying on with "no
+        # stops found" would drop the existing stops from the relations (and,
+        # with --add-missing-stops, duplicate every stop).
+        try:
+            result = overpass.query(query, timeout=60)
+        except overpass.OverpassError as e:
+            raise overpass.OverpassError(
+                f"Could not fetch the existing stops from Overpass, aborting: {e}"
+            ) from e
 
-        while retry_count <= max_retries:
-            try:
-                logger.info(
-                    f"Querying Overpass API for stops in route BBox (attempt {retry_count + 1})"
+        # Existing platforms: nodes and ways (stations are not platforms)
+        candidates: list[OSMNode | OSMWay] = []
+        for element in result.get("elements", []):
+            el_type = element.get("type")
+            el_id = element.get("id")
+            if not el_id or el_type not in ("node", "way"):
+                continue
+
+            # Forces tags to be strings
+            tags = {
+                str(k): str(v)
+                for k, v in element.get("tags", {}).items()
+                if v is not None
+            }
+            if self._is_station(tags):
+                continue
+
+            meta = {
+                "id": int(el_id),
+                "version": element.get("version", 1),
+                "changeset": element.get("changeset"),
+                "timestamp": element.get("timestamp"),
+                "user": element.get("user"),
+                "uid": element.get("uid"),
+                "tags": tags,
+            }
+            candidate: OSMNode | OSMWay
+            if el_type == "node":
+                candidate = OSMNode(lat=element["lat"], lon=element["lon"], **meta)
+            else:
+                geometry = [
+                    (p["lat"], p["lon"]) for p in element.get("geometry", []) if p
+                ]
+                if not geometry:
+                    continue  # no line to measure the distance to
+                candidate = OSMWay(
+                    nodes=[int(n) for n in element.get("nodes", [])],
+                    geometry=geometry,
+                    **meta,
                 )
-                response = requests.post(
-                    self.OVERPASS_URL,
-                    data=query,
-                    headers={"User-Agent": self.USER_AGENT},
-                )
+            # Capture original state from Overpass for functional comparison
+            candidate.original_tags = tags.copy()
+            candidates.append(candidate)
 
-                if response.status_code == 200:
-                    result = response.json()
+        logger.debug(f"Overpass returned {len(candidates)} candidate platforms in BBox")
 
-                    # Create OSMNode objects from all results
-                    all_osm_nodes: list[OSMNode] = []
-                    for element in result.get("elements", []):
-                        if element["type"] == "node":
-                            node_id = element.get("id")
-                            if not node_id:
-                                continue
+        # Now match each input stop to its nearest OSM platform
+        for stop_row in stops.iter_rows(named=True):
+            stop_lat = stop_row["lat"]
+            stop_lon = stop_row["lon"]
+            gtfs_stop_id = str(stop_row["stop_id"])
 
-                            # Forces tags to be strings
-                            node_tags = {
-                                str(k): str(v)
-                                for k, v in element.get("tags", {}).items()
-                                if v is not None
-                            }
+            closest_node: OSMNode | OSMWay | None = None
 
-                            osm_node = OSMNode(
-                                id=int(node_id),
-                                lat=element["lat"],
-                                lon=element["lon"],
-                                version=element.get("version", 1),
-                                changeset=element.get("changeset"),
-                                timestamp=element.get("timestamp"),
-                                user=element.get("user"),
-                                uid=element.get("uid"),
-                                tags=node_tags,
-                            )
-                            # Capture original state from Overpass for functional comparison
-                            osm_node.original_tags = node_tags.copy()
-                            all_osm_nodes.append(osm_node)
+            # Priority match: check if any platform already has the gtfs:stop_id
+            id_match = next((c for c in candidates if c.tags.get("gtfs:stop_id") == gtfs_stop_id), None)
+            if id_match:
+                dist = self._distance_to(id_match, stop_lat, stop_lon)
+                if dist <= max_distance * 2: # Loose distance check for ID matches
+                    closest_node = id_match
+                    logger.debug(f"  Stop {gtfs_stop_id} matched by gtfs:stop_id to {self._describe(id_match)}")
 
-                    logger.debug(f"Overpass returned {len(all_osm_nodes)} candidate nodes in BBox")
-
-                    # Now match each input stop to its nearest OSM node
-                    for stop_row in stops.iter_rows(named=True):
-                        stop_lat = stop_row["lat"]
-                        stop_lon = stop_row["lon"]
-                        gtfs_stop_id = str(stop_row["stop_id"])
-
-                        # Find the closest OSM node to this stop
-                        closest_node = None
-                        min_distance = float("inf")
-
-                        # Priority match: check if any node already has the gtfs:stop_id
-                        id_match = next((n for n in all_osm_nodes if n.tags.get("gtfs:stop_id") == gtfs_stop_id), None)
-                        if id_match:
-                            dist = self._calculate_distance(stop_lat, stop_lon, id_match.lat, id_match.lon)
-                            if dist <= max_distance * 2: # Loose distance check for ID matches
-                                closest_node = id_match
-                                logger.debug(f"  Stop {gtfs_stop_id} matched by gtfs:stop_id to Node {id_match.id}")
-
-                        if not closest_node:
-                            for osm_node in all_osm_nodes:
-                                distance = self._calculate_distance(
-                                    stop_lat, stop_lon, osm_node.lat, osm_node.lon
-                                )
-
-                                if (
-                                    distance < min_distance and distance <= max_distance
-                                ):
-                                    min_distance = distance
-                                    closest_node = osm_node
-                            
-                            if closest_node:
-                                logger.debug(f"  Stop {gtfs_stop_id} matched by proximity ({min_distance:.1f}m) to Node {closest_node.id}")
-
-                        # Add the closest node (or None if no match within radius)
-                        if closest_node:
-                            if self._apply_faithful_stop_tags(closest_node, stop_row):
-                                if not any(n.id == closest_node.id for n in self.modified_nodes):
-                                    self.modified_nodes.append(closest_node)
-
-                            osm_elements.append(closest_node)
-                            # Remove from pool to avoid duplicate matches
-                            all_osm_nodes.remove(closest_node)
-                        else:
-                            logger.debug(
-                                f"No OSM stop found within {max_distance}m of GTFS stop at {stop_lat}, {stop_lon}"
-                            )
-                            if add_missing_stops:
-                                new_stop = OSMNode(
-                                    id=-1 * string_to_unique_int(str(stop_row["stop_id"])),
-                                    lat=stop_lat,
-                                    lon=stop_lon,
-                                    tags={
-                                        "name": stop_row["name"],
-                                        "public_transport": "platform",
-                                        "highway": "bus_stop",
-                                        "bus": "yes",
-                                        "gtfs:stop_id": str(stop_row["stop_id"])
-                                    },
-                                )
-                                if not self.is_stop_duplicate(new_stop):
-                                    logger.debug(f"Adding new stop {new_stop.id}")
-                                    self.new_stops.append(new_stop)
-                                else:
-                                    logger.debug(
-                                        f"Skipping duplicate stop {new_stop.id}"
-                                    )
-                                osm_elements.append(new_stop)
-
-                    # Success - break out of retry loop
-                    break
-
-                elif response.status_code in [429, 504]:
-                    retry_count += 1
-                    error_base = (
-                        f"Request error by Overpass API (HTTP {response.status_code})."
+            if not closest_node:
+                # Nearest by distance to the node, or to the way's line itself (never its
+                # centre: a long platform, or a stop at the corner of a terminal, would be far
+                # from it). On a tie a node wins over a way.
+                best: tuple[tuple[float, bool], OSMNode | OSMWay] | None = None
+                for candidate in candidates:
+                    key = (
+                        self._distance_to(candidate, stop_lat, stop_lon),
+                        isinstance(candidate, OSMWay),
                     )
-                    if retry_count <= max_retries:
-                        logger.warning(
-                            " ".join(
-                                [
-                                    error_base,
-                                    "Retrying in 2 seconds...",
-                                    f"(attempt {retry_count + 1}/{max_retries + 1})",
-                                ]
-                            )
-                        )
-                        time.sleep(2)
+                    if key[0] <= max_distance and (best is None or key < best[0]):
+                        best = (key, candidate)
+
+                if best:
+                    closest_node = best[1]
+                    logger.debug(f"  Stop {gtfs_stop_id} matched by proximity ({best[0][0]:.1f}m) to {self._describe(closest_node)}")
+
+            # Add the closest platform (or None if no match within radius)
+            if closest_node:
+                if self._apply_faithful_stop_tags(closest_node, stop_row):
+                    if not any(
+                        type(n) is type(closest_node) and n.id == closest_node.id
+                        for n in self.modified_stops
+                    ):
+                        self.modified_stops.append(closest_node)
+
+                osm_elements.append(closest_node)
+                # Remove from pool to avoid duplicate matches
+                candidates.remove(closest_node)
+            else:
+                logger.debug(
+                    f"No OSM stop found within {max_distance}m of GTFS stop at {stop_lat}, {stop_lon}"
+                )
+                if add_missing_stops:
+                    new_stop = OSMNode(
+                        id=-1 * string_to_unique_int(str(stop_row["stop_id"])),
+                        lat=stop_lat,
+                        lon=stop_lon,
+                        tags={
+                            "name": stop_row["name"],
+                            "public_transport": "platform",
+                            "highway": "bus_stop",
+                            "bus": "yes",
+                            "gtfs:stop_id": str(stop_row["stop_id"])
+                        },
+                    )
+                    if not self.is_stop_duplicate(new_stop):
+                        logger.debug(f"Adding new stop {new_stop.id}")
+                        self.new_stops.append(new_stop)
                     else:
-                        logger.error(
-                            " ".join(
-                                [error_base, f"Max retries ({max_retries}) exceeded."]
-                            )
+                        logger.debug(
+                            f"Skipping duplicate stop {new_stop.id}"
                         )
-                        break
-                else:
-                    logger.warning(
-                        f"Failed to query Overpass API: HTTP {response.status_code}"
-                    )
-                    break
-
-            except Exception as e:
-                logger.warning(f"Error querying nearby stops: {str(e)}")
-                break
+                    osm_elements.append(new_stop)
 
         # After processing all stops, batch check for duplicates
         if add_missing_stops:
@@ -1143,7 +1394,14 @@ class OSMRelationBuilder:
         
         stop_locations = (
             stop_ids_df.join(
-                stops_lf.select(["stop_id", "stop_lat", "stop_lon", "stop_name"]),
+                stops_lf.select(
+                    [
+                        pl.col("stop_id").cast(pl.Utf8),
+                        "stop_lat",
+                        "stop_lon",
+                        "stop_name",
+                    ]
+                ),
                 on="stop_id",
                 how="inner",
             )
@@ -1312,42 +1570,111 @@ class OSMRelationBuilder:
         """
         logger.info(f"Writing OSM data to {output_path}")
 
-        # Writing logic
         try:
-            with open(output_path, "w") as f:
-                f.write("<?xml version='1.0' encoding='UTF-8'?>\n")
-                f.write("<osmChange version='0.6' generator='gtfstoosm'>\n")
-
-                # Separate elements for create and modify
+            # Separate elements for create and modify
+            if self.tags_only:
+                # Relations that don't exist in OSM would be created empty
+                to_create = []
+            else:
                 to_create = (
                     [s for s in self.new_stops]
                     + [n for n in self.nodes]
                     + [r for r in self.relations if r.id < 0]
                 )
-                # Only include modified elements that have actual functional changes
-                to_modify = [
-                    r for r in self.relations if r.id > 0 and r.is_functionally_changed()
-                ] + [n for n in self.modified_nodes if n.is_functionally_changed()]
+            # Only include modified elements that have actual functional changes
+            modified_relations = [
+                r for r in self.relations if r.id > 0 and r.is_functionally_changed()
+            ]
+            modified_nodes = [
+                n for n in self.modified_stops if n.is_functionally_changed()
+            ]
 
-                if to_create:
-                    f.write("<create>\n")
-                    for element in to_create:
-                        f.write(element.to_xml() + "\n")
-                    f.write("</create>\n")
+            if not self.split or not modified_relations:
+                self._write_osc(
+                    output_path, to_create, modified_relations + modified_nodes
+                )
+                logger.info(f"Successfully wrote OSM data to {output_path}")
+                return
 
-                if to_modify:
-                    f.write("<modify>\n")
-                    for element in to_modify:
-                        f.write(element.to_xml() + "\n")
-                    f.write("</modify>\n")
-
-                f.write("</osmChange>\n")
-
-            logger.info(f"Successfully wrote OSM data to {output_path}")
+            chunks = self._split_relations(modified_relations, self.split)
+            for i, chunk in enumerate(chunks, start=1):
+                path = self._numbered_path(output_path, i)
+                # New elements and modified nodes go in the first file only
+                first = i == 1
+                self._write_osc(
+                    path,
+                    to_create if first else [],
+                    chunk + (modified_nodes if first else []),
+                )
+                logger.info(f"Wrote {len(chunk)} relations to {path}")
+            logger.info(
+                f"Successfully wrote {len(modified_relations)} relations "
+                f"to {len(chunks)} files"
+            )
 
         except Exception as e:
             logger.error(f"Error writing OSM file: {str(e)}")
             raise OSError(f"Failed to write OSM file: {str(e)}") from e
+
+    @staticmethod
+    def _numbered_path(output_path: str, index: int) -> str:
+        """rio.osc -> rio-001.osc"""
+        base, ext = os.path.splitext(output_path)
+        return f"{base}-{index:03d}{ext}"
+
+    @staticmethod
+    def _split_relations(
+        relations: list[OSMRelation], size: int
+    ) -> list[list[OSMRelation]]:
+        """
+        Split relations into chunks of about ``size``, ordered by ref.
+
+        Relations sharing a ref (a route_master and its variants) are never
+        separated, so a chunk can exceed ``size`` when one ref has more
+        relations than that.
+        """
+        groups: dict[str, list[OSMRelation]] = {}
+        for rel in sorted(relations, key=lambda r: (r.tags.get("ref") is None, r.id)):
+            # Relations without a ref are never grouped together
+            key = rel.tags.get("ref") or f"\0{rel.id}"
+            groups.setdefault(key, []).append(rel)
+
+        chunks: list[list[OSMRelation]] = []
+        current: list[OSMRelation] = []
+        for key in sorted(groups, key=lambda k: (k.startswith("\0"), k)):
+            group = groups[key]
+            if current and len(current) + len(group) > size:
+                chunks.append(current)
+                current = []
+            current.extend(group)
+        if current:
+            chunks.append(current)
+        return chunks
+
+    @staticmethod
+    def _write_osc(
+        path: str,
+        to_create: Sequence[OSMNode | OSMRelation],
+        to_modify: Sequence[OSMNode | OSMWay | OSMRelation],
+    ) -> None:
+        """Write one osmChange file."""
+        with open(path, "w") as f:
+            f.write("<?xml version='1.0' encoding='UTF-8'?>\n")
+            f.write("<osmChange version='0.6' generator='gtfstoosm'>\n")
+
+            if to_create:
+                f.write("<create>\n")
+                for element in to_create:
+                    f.write(element.to_xml() + "\n")
+                f.write("</create>\n")
+
+            if to_modify:
+                f.write("<modify>\n")
+                for element in to_modify:
+                    f.write(element.to_xml() + "\n")
+                f.write("</modify>\n")
+
+            f.write("</osmChange>\n")
 
 
 def convert_gtfs_to_osm(
@@ -1393,6 +1720,10 @@ def convert_gtfs_to_osm(
             route_ref_pattern=options.get("route_ref_pattern"),
             relation_tags=options.get("relation_tags"),
             merge_strategy=options.get("merge_strategy", "conflict"),
+            tags_only=options.get("tags_only", False),
+            jobs=options.get("jobs", 2),
+            show_progress=options.get("show_progress", False),
+            split=options.get("split"),
         )
 
         logger.debug(f"OSMRelationBuilder options: {builder}")

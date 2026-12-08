@@ -81,6 +81,9 @@ class OSMNode(OSMElement):
 class OSMWay(OSMElement):
     nodes: list[int] = field(default_factory=list)
     visible: bool = True
+    # Where the way runs, as (lat, lon) points; filled from Overpass `out geom`
+    # so a stop can be matched against the line itself, not its centre
+    geometry: list[tuple[float, float]] = field(default_factory=list)
 
     def add_node(self, node_id: int) -> None:
         """Add a node to the way."""
@@ -92,6 +95,7 @@ class OSMWay(OSMElement):
         if self.tags:
             osm_text += "\n" + self.tags_to_xml()
         osm_text += "\n</way>"
+        return osm_text
 
 
 @dataclass(slots=True)

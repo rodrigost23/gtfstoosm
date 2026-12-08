@@ -50,6 +50,7 @@ class GTFSFeed(BaseModel):
             "shapes.txt",
             "calendar.txt",
             "calendar_dates.txt",
+            "frequencies.txt",
         ]
     )
 
@@ -298,8 +299,8 @@ class GTFSFeed(BaseModel):
                 # Hybrid Strategy:
                 # Eager (Small/Metadata): agency, stops, routes, calendar
                 # Lazy (Big/Data): stop_times, trips, shapes
-                metadata_files = {"agency.txt", "stops.txt", "routes.txt", "calendar.txt", "calendar_dates.txt"}
-                
+                metadata_files = {"agency.txt", "stops.txt", "routes.txt", "calendar.txt", "calendar_dates.txt", "frequencies.txt"}
+
                 needed_files = set(self.required_files) | set(self.optional_files)
                 for file in all_files:
                     if file in needed_files:

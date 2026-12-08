@@ -1,8 +1,70 @@
 import random
 import re
+import sys
+import time
+from collections.abc import Iterable, Iterator
+from typing import TypeVar
 
 import atlus
 from pydantic import BaseModel
+
+T = TypeVar("T")
+
+
+class Progress:
+    """Minimal stderr progress bar (no extra dependency).
+
+    On a terminal it redraws a single line; otherwise it prints a line every 10%
+    so logs from pipes/CI stay readable.
+    """
+
+    def __init__(self, total: int, desc: str = "", enabled: bool = True):
+        self.total = total
+        self.desc = desc
+        self.enabled = enabled and total > 0
+        self.count = 0
+        self.start = time.monotonic()
+        self._tty = sys.stderr.isatty()
+        self._last_decile = -1
+
+    def update(self, n: int = 1) -> None:
+        self.count += n
+        if not self.enabled:
+            return
+        if self._tty:
+            self._draw()
+        else:
+            decile = self.count * 10 // self.total
+            if decile != self._last_decile:
+                self._last_decile = decile
+                self._draw(newline=True)
+
+    def _draw(self, newline: bool = False) -> None:
+        frac = min(self.count / self.total, 1.0)
+        elapsed = time.monotonic() - self.start
+        eta = elapsed / frac - elapsed if frac > 0 else 0
+        filled = int(frac * 24)
+        line = (
+            f"{self.desc} [{'#' * filled}{'-' * (24 - filled)}] "
+            f"{self.count}/{self.total} {frac:4.0%} "
+            f"elapsed {elapsed:.0f}s eta {eta:.0f}s"
+        )
+        end = "\n" if newline else "\r"
+        sys.stderr.write(f"{line}{end}")
+        sys.stderr.flush()
+
+    def close(self) -> None:
+        if self.enabled and self._tty:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+
+    def wrap(self, items: Iterable[T]) -> Iterator[T]:
+        try:
+            for item in items:
+                yield item
+                self.update()
+        finally:
+            self.close()
 
 
 class Trip(BaseModel):

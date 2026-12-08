@@ -28,6 +28,29 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
 - `--add-missing-stops`: Add stops that are missing from the OSM database to the output (default: False)
   - Note: Cannot be used with `--exclude-stops`
 
+#### Tags-only mode
+
+- `--tags-only`: Only update the tags of relations that already exist in OSM (default: False)
+  - Skips stops and ways entirely (no node query, no Valhalla map matching), so it is much faster
+  - Existing relations keep their members as they are; relations not found in OSM are not created
+  - Overwritten from GTFS: `colour`, `network`, `opening_hours`, `interval` and the `gtfs:*` link tags. Only the keys GTFS actually computed are replaced
+  - Filled only when missing: `operator` (GTFS gives the agency, which is usually the network, not the company running the line), `duration`
+  - Never touched: `name`, `from`, `to`, `description`
+  - **No tag is ever deleted.** If GTFS does not compute an interval, a hand-mapped `interval` or `interval:conditional` stays as it is
+  - `opening_hours` runs from the first departure to the last arrival of the variant, per group of days; for frequency-based trips it runs from the start to the end of the frequency windows. Sunday always carries `PH` (`Su,PH`, `Sa-Su,PH`)
+  - `interval` is the dominant headway (the one that covers most service time), from `frequencies.txt` when the feed has it, otherwise from the gaps between departures at the first stop. `interval:conditional` is never generated, and an existing one is left untouched
+  - Variants are matched to existing relations by `gtfs:shape_id`, `gtfs:route_id`, name, or `from`/`to`
+  - Cannot be combined with `--add-missing-stops`, `--exclude-stops` or `--exclude-routes`
+  - Combine with `--relation-tags` to set extra tags such as `network:wikidata`
+
+#### Splitting the output
+
+- `--split N`: Write at most `N` modified relations per file, as `output-001.osc`, `output-002.osc`, ... (`-o output.osc`)
+  - Useful when many relations changed: JOSM downloads the current version of each one to build conflicts, so smaller files load much faster and make smaller changesets
+  - A route_master and its variants (same `ref`) always stay in the same file, so a file can exceed `N` if one `ref` has more relations than that
+  - New elements and modified nodes go in the first file
+  - Without `--split`, a single file is written
+
 #### Route Filtering
 
 - `--route-ref-pattern`: Regex pattern to filter routes by their `route_id`. This allows you to process only specific routes that match the pattern. Note that most GTFS feeds use the route reference code as the `route_id`, but some use a random integer.
@@ -40,6 +63,17 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
 - `--stop-search-radius`: Radius in meters to search for existing OSM stops (default: 10.0)
   - Decrease for more precise matching in dense areas
   - Any value above 10 meters will be ignored because it will take too long to search
+  - An existing stop can be a node or a way (`highway=bus_stop` / `public_transport=platform`).
+    For a way, the distance is measured to its line (to the nearest point of it, and `0` inside
+    a closed way), not to its centre, so a stop at the end of a long platform or at the corner
+    of a terminal still matches. A way matched this way is added to the route as a `way`
+    member with `role=platform`, and gets the same GTFS tags as a node. A way with no `highway`
+    tag gets `highway=platform` (`highway=bus_stop` is for nodes); an existing `highway` tag is
+    never rewritten. Ways tagged only `highway=platform` + `bus=yes` are found too
+  - Stations (`public_transport=station`, `amenity=bus_station`) are terminal buildings and
+    are never matched
+  - If Overpass cannot be reached (every mirror failed) the run stops with an error instead of
+    treating it as "no stops found"
 
 #### Route Options
 
@@ -95,7 +129,8 @@ convert_gtfs_to_osm(
 
 The converter generates standard OSM XML files containing:
 
-1. Nodes for transit stops with appropriate tags:
+1. Nodes for transit stops with appropriate tags (new stops only with `--add-missing-stops`;
+   existing platforms mapped as nodes or ways are tagged in a `<modify>` block):
    - `public_transport=platform`
    - `highway=bus_stop`
    - `name=*` (from GTFS stop_name)

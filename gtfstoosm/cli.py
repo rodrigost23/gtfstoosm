@@ -81,6 +81,18 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
         help="Add stops missing from the database to the output (default: False)",
     )
 
+    parser.add_argument(
+        "--tags-only",
+        dest="tags_only",
+        action="store_true",
+        default=False,
+        help=(
+            "Only update tags (colour, network, operator, opening_hours, interval, "
+            "duration...) of relations that already exist in OSM. Stops and ways are "
+            "not processed, members are left untouched, and no new relations are created"
+        ),
+    )
+
     # parser.add_argument(
     #     "--route-types",
     #     dest="route_types",
@@ -135,6 +147,34 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--split",
+        dest="split",
+        type=int,
+        default=None,
+        help=(
+            "Write at most N modified relations per file (out-001.osc, out-002.osc, ...). "
+            "A route_master and its variants (same ref) always stay in the same file"
+        ),
+    )
+
+    parser.add_argument(
+        "--jobs",
+        "-j",
+        dest="jobs",
+        type=int,
+        default=2,
+        help="Parallel Overpass requests, only used if the single bulk query fails (default: 2)",
+    )
+
+    parser.add_argument(
+        "--no-progress",
+        dest="no_progress",
+        action="store_true",
+        default=False,
+        help="Disable the progress bars",
+    )
+
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -166,6 +206,17 @@ def main(args: list[str] | None = None) -> int:
             logger.error(f"Input GTFS feed not found: {parsed_args.input_feed}")
             return 1
 
+        if parsed_args.tags_only and (
+            parsed_args.add_missing_stops
+            or parsed_args.exclude_stops
+            or parsed_args.exclude_routes
+        ):
+            logger.error(
+                "--tags-only cannot be combined with --add-missing-stops, "
+                "--exclude-stops or --exclude-routes"
+            )
+            return 1
+
         # Validate add missing stops
         if parsed_args.add_missing_stops and parsed_args.exclude_stops:
             logger.error("Cannot add missing stops without including stops")
@@ -174,6 +225,10 @@ def main(args: list[str] | None = None) -> int:
         # Validate something is included
         if parsed_args.exclude_stops and parsed_args.exclude_routes:
             logger.error("Nothing to convert")
+            return 1
+
+        if parsed_args.split is not None and parsed_args.split < 1:
+            logger.error("--split must be at least 1")
             return 1
 
         if parsed_args.stop_search_radius < 0:
@@ -202,6 +257,10 @@ def main(args: list[str] | None = None) -> int:
             if parsed_args.relation_tags
             else None,
             "merge_strategy": parsed_args.merge_strategy,
+            "tags_only": parsed_args.tags_only,
+            "split": parsed_args.split,
+            "jobs": parsed_args.jobs,
+            "show_progress": not parsed_args.no_progress,
             # "route_types": parsed_args.route_types,
             # "agency_id": parsed_args.agency_id,
         }

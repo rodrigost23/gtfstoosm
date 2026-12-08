@@ -2,6 +2,7 @@
 
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 from xml.etree import ElementTree
 
 import polars as pl
@@ -591,6 +592,12 @@ class TestWriteToFile:
 
 class TestConvertGTFSToOSM:
     """Tests for the convert_gtfs_to_osm function."""
+
+    @pytest.fixture(autouse=True)
+    def overpass_has_no_results(self):
+        """Overpass answers, with nothing found (a failing Overpass aborts the run)."""
+        with patch("gtfstoosm.overpass.query", return_value={"elements": []}):
+            yield
 
     @pytest.mark.slow
     def test_convert_gtfs_to_osm_success(self, minimal_gtfs_zip, tmp_path):
