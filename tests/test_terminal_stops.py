@@ -79,7 +79,8 @@ def test_existing_node_gets_the_stop_id_and_is_moved():
     items, new, changed = _run([_p("s1", "A9")], [node])
     assert items[0].how == "proximity" and not new and changed == [node]
     assert node.tags["gtfs:stop_id"] == "s1" and node.tags["bus"] == "yes"
-    assert node.tags["name"] == "X"  # never overwritten
+    assert node.tags["name"] == "Terminal :: Plataforma A9"  # the GTFS name replaces "X"
+    assert any("name 'X' -> 'Terminal :: Plataforma A9'" in a for a in items[0].actions)
     assert abs(node.lat - LAT) < 1e-9  # moved to the GTFS position
 
 
@@ -288,3 +289,22 @@ def test_other_stops_ids_on_a_way_are_left_alone():
     line = _line(**{"gtfs:stop_id": "other"})
     _run([_p("s1", "C9")], [line])
     assert line.tags["gtfs:stop_id"] == "other"
+
+
+def test_a_name_that_already_matches_is_not_a_change():
+    node = _n(1, 0.0, highway="bus_stop", public_transport="platform", bus="yes",
+              name="Terminal :: Plataforma A9", **{"gtfs:stop_id": "s1"})
+    items, _, changed = _run([_p("s1", "A9")], [node], ref=False)
+    assert changed == [] and not any("name" in a for a in items[0].actions)
+
+
+def test_a_missing_name_is_added():
+    node = _n(1, 1.0, highway="bus_stop")
+    items, _, _ = _run([_p("s1", "A9")], [node])
+    assert node.tags["name"] == "Terminal :: Plataforma A9" and "name added" in items[0].actions
+
+
+def test_a_name_with_xml_characters_is_escaped_when_it_replaces():
+    node = _n(1, 1.0, highway="bus_stop", name="old")
+    _run([_p("s1", "A9", name='A & "B"')], [node])
+    assert node.tags["name"] == "A &amp; &quot;B&quot;"

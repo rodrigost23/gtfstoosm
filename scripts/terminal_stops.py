@@ -352,8 +352,9 @@ def plan(
         wanted = {"gtfs:stop_id": p.stop_id, "public_transport": "platform", "bus": "yes"}
         if not any(k in el.tags for k in ("highway", "railway")):
             wanted["highway"] = "platform" if isinstance(el, OSMWay) else "bus_stop"
-        if "name" not in el.tags:
-            wanted["name"] = p.name
+        # the GTFS name replaces whatever name the platform has
+        wanted["name"] = p.name
+        old_name = el.tags.get("name")
         # ref and gtfs:stop_code only fill a gap: what is already there stays
         for key, value in p.descriptive_tags(ref).items():
             if key not in el.tags:
@@ -362,7 +363,13 @@ def plan(
         for k in tag_changes:
             el.tags[k] = _escape({k: wanted[k]})[k]
         if tag_changes:
-            item.actions.append("tags: " + ", ".join(tag_changes))
+            others = [k for k in tag_changes if k != "name"]
+            if others:
+                item.actions.append("tags: " + ", ".join(others))
+            if "name" in tag_changes:
+                item.actions.append(
+                    f"name '{old_name}' -> '{p.name}'" if old_name else "name added"
+                )
 
         if move and isinstance(el, OSMNode) and d > 0.5:
             if el.id in vertices:
