@@ -126,10 +126,23 @@ def find_terminal(terminals: list[Terminal], query: str) -> Terminal:
 # ----------------------------------------------------------------- OSM ----
 
 
+def is_stop_position(tags: dict[str, str], on_way: bool) -> bool:
+    """
+    A node that marks where the bus stops on the road, not the platform: tagged
+    public_transport=stop_position, or a node on a way that is not itself tagged
+    as a platform. These are never platforms, so they are left alone.
+    """
+    kind = tags.get("public_transport")
+    return kind == "stop_position" or (on_way and kind != "platform")
+
+
 def fetch_candidates(
     platforms: list[Platform], margin_m: float
-) -> tuple[list[OSMNode | OSMWay], set[int]]:
-    """Existing platforms around the terminal, and the ids of nodes that are vertices of ways."""
+) -> tuple[list[OSMNode | OSMWay], set[int], list[OSMNode]]:
+    """
+    Existing platforms around the terminal, the ids of nodes that are vertices of
+    ways, and the stop positions found (ignored: not platforms).
+    """
     lats = [p.lat for p in platforms]
     lons = [p.lon for p in platforms]
     dlat = margin_m / 111_000
@@ -153,10 +166,11 @@ def fetch_candidates(
     elements = overpass.query(query, timeout=60).get("elements", [])
 
     candidates: list[OSMNode | OSMWay] = []
-    vertices: set[int] = set()
+    stop_positions: list[OSMNode] = []
+    vertices = {
+        int(n) for el in elements if el.get("type") == "way" for n in el.get("nodes", [])
+    }
     for el in elements:
-        if el.get("type") == "way":
-            vertices.update(int(n) for n in el.get("nodes", []))
         tags = {str(k): str(v) for k, v in el.get("tags", {}).items()}
         if "version" not in el or OSMRelationBuilder._is_station(tags):
             continue  # a way only listed to know its vertices, or a station building
@@ -171,6 +185,9 @@ def fetch_candidates(
         }
         if el["type"] == "node":
             candidate: OSMNode | OSMWay = OSMNode(lat=el["lat"], lon=el["lon"], **meta)
+            if is_stop_position(tags, int(el["id"]) in vertices):
+                stop_positions.append(candidate)
+                continue
         else:
             geometry = [(p["lat"], p["lon"]) for p in el.get("geometry", []) if p]
             if not geometry:
@@ -178,7 +195,7 @@ def fetch_candidates(
             candidate = OSMWay(nodes=[int(x) for x in el["nodes"]], geometry=geometry, **meta)
         candidate.original_tags = tags.copy()
         candidates.append(candidate)
-    return candidates, vertices
+    return candidates, vertices, stop_positions
 
 
 # ---------------------------------------------------------------- plan ----
@@ -395,11 +412,20 @@ def main(argv: list[str] | None = None) -> int:
     console.print(f"{terminal.name}: {len(terminal.platforms)} platforms in the GTFS")
     margin = max(args.radius, args.ref_radius, args.max_move) + 20
     try:
-        candidates, vertices = fetch_candidates(terminal.platforms, margin)
+        candidates, vertices, stop_positions = fetch_candidates(terminal.platforms, margin)
     except overpass.OverpassError as e:
         console.print(f"[red]Could not fetch the existing platforms from Overpass:[/] {e}")
         return 1
-    console.print(f"{len(candidates)} existing platforms found in OSM around it")
+    console.print(
+        f"{len(candidates)} existing platforms found in OSM around it; "
+        f"{len(stop_positions)} stop positions ignored (not touched)"
+    )
+    for sp in stop_positions:
+        if "gtfs:stop_id" in sp.tags:  # left by an earlier run that took it for a platform
+            console.print(
+                f"[yellow]node/{sp.id} is a stop position but has gtfs:stop_id="
+                f"{sp.tags['gtfs:stop_id']}: probably put there by mistake[/]"
+            )
 
     items, new_nodes, changed = plan(
         terminal.platforms,

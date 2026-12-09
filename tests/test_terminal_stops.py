@@ -132,6 +132,32 @@ def test_the_name_is_escaped_for_the_xml():
     assert new[0].tags["name"] == "A &amp; &quot;B&quot;"
 
 
+def test_stop_positions_are_told_apart_from_platforms():
+    is_sp = ts.is_stop_position
+    assert is_sp({"public_transport": "stop_position", "highway": "bus_stop"}, on_way=False)
+    assert is_sp({"highway": "bus_stop", "bus": "yes"}, on_way=True)  # on a way, not a platform
+    assert not is_sp({"highway": "bus_stop", "public_transport": "platform"}, on_way=True)
+    assert not is_sp({"highway": "bus_stop"}, on_way=False)  # alone, off any way
+
+
+def test_fetch_ignores_stop_positions():
+    elements = [
+        {"type": "node", "id": 1, "version": 1, "lat": LAT, "lon": LON,
+         "tags": {"highway": "bus_stop", "public_transport": "stop_position"}},
+        {"type": "node", "id": 2, "version": 1, "lat": LAT, "lon": LON,
+         "tags": {"highway": "bus_stop"}},  # a vertex of a way below
+        {"type": "node", "id": 3, "version": 1, "lat": LAT, "lon": LON,
+         "tags": {"highway": "bus_stop", "public_transport": "platform"}},
+        {"type": "way", "id": 50, "nodes": [2, 9]},  # skeleton only: lists the vertices
+    ]
+    from unittest.mock import patch
+
+    with patch.object(ts.overpass, "query", return_value={"elements": elements}):
+        candidates, vertices, ignored = ts.fetch_candidates([_p("s1", "A9")], 50.0)
+    assert [c.id for c in candidates] == [3]
+    assert sorted(n.id for n in ignored) == [1, 2] and vertices == {2, 9}
+
+
 def test_find_terminal_ignores_accents_and_case():
     terminals = [ts.Terminal("t1", "Terminal Jardim Oceânico"), ts.Terminal("t2", "Terminal Alvorada")]
     assert ts.find_terminal(terminals, "oceanico").stop_id == "t1"

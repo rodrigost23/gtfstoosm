@@ -248,6 +248,19 @@ class TestTaggingAndOutput:
         assert "<way" not in second
 
 
+class TestStopPositions:
+    def test_a_stop_position_is_never_matched_or_rewritten(self):
+        pos = _node(1, A[0], A[1], {"highway": "bus_stop", "public_transport": "stop_position"})
+        builder, found, _ = _run([pos], _stops(("s1", A[0], A[1])), radius=10.0)
+        assert found == [] and builder.modified_stops == []  # nothing rewritten
+
+    def test_the_platform_next_to_it_is_still_found(self):
+        pos = _node(1, A[0], A[1], {"public_transport": "stop_position", "bus": "yes"})
+        plat = _node(2, A[0], A[1] - 0.00003)
+        _, found, _ = _run([pos, plat], _stops(("s1", A[0], A[1])), radius=10.0)
+        assert [f.id for f in found] == [2]
+
+
 class TestMatchByRef:
     """platform_code/stop_code only help to match; they are never written."""
 

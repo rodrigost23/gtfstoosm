@@ -1472,7 +1472,9 @@ class OSMRelationBuilder:
                 for k, v in element.get("tags", {}).items()
                 if v is not None
             }
-            if self._is_station(tags):
+            # A stop position (where the bus stops on the road) is not a platform:
+            # making it one would break it, so it is never a candidate
+            if self._is_station(tags) or tags.get("public_transport") == "stop_position":
                 continue
 
             meta = {
