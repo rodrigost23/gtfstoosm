@@ -165,6 +165,28 @@ def test_stop_positions_are_told_apart_from_platforms():
     assert not is_sp({"highway": "bus_stop"}, on_way=False)  # alone, off any way
 
 
+def test_gtfs_tags_are_taken_off_stop_positions_and_nothing_else():
+    marked = _n(1, public_transport="stop_position", bus="yes", name="Ponto",
+                **{"gtfs:stop_id": "s1", "gtfs:stop_code": "TAL1"})
+    clean = _n(2, public_transport="stop_position")
+    cleaned = ts.strip_gtfs_tags([marked, clean])
+    assert [n.id for n, _ in cleaned] == [1]
+    assert cleaned[0][1] == {"gtfs:stop_id": "s1", "gtfs:stop_code": "TAL1"}
+    assert marked.tags == {"public_transport": "stop_position", "bus": "yes", "name": "Ponto"}
+    assert marked.tags != marked.original_tags  # so the .osc carries the change
+    assert clean.tags == clean.original_tags
+
+
+def test_the_cleaned_node_is_written_as_a_modify(tmp_path):
+    node = _n(5, public_transport="stop_position", **{"gtfs:stop_id": "s1"})
+    ts.strip_gtfs_tags([node])
+    path = tmp_path / "x.osc"
+    ts.write_osc(str(path), [], [node])
+    text = path.read_text()
+    assert "<modify>" in text and 'id="5"' in text and 'k="gtfs:' not in text
+    assert 'k="public_transport" v="stop_position"' in text
+
+
 def test_fetch_ignores_stop_positions():
     elements = [
         {"type": "node", "id": 1, "version": 1, "lat": LAT, "lon": LON,

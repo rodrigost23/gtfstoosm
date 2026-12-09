@@ -149,6 +149,24 @@ def is_stop_position(tags: dict[str, str], on_way: bool) -> bool:
     return kind == "stop_position" or (on_way and kind != "platform")
 
 
+GTFS_KEYS = ("gtfs:stop_id", "gtfs:stop_code")
+
+
+def strip_gtfs_tags(
+    stop_positions: list[OSMNode],
+) -> list[tuple[OSMNode, dict[str, str]]]:
+    """
+    Remove gtfs:stop_id / gtfs:stop_code from stop positions, in place. Returns the
+    nodes that changed with the tags taken off each; the rest of their tags stay.
+    """
+    cleaned = []
+    for node in stop_positions:
+        removed = {k: node.tags.pop(k) for k in GTFS_KEYS if k in node.tags}
+        if removed:
+            cleaned.append((node, removed))
+    return cleaned
+
+
 def fetch_candidates(
     platforms: list[Platform], margin_m: float
 ) -> tuple[list[OSMNode | OSMWay], set[int], list[OSMNode]]:
@@ -430,16 +448,20 @@ def main(argv: list[str] | None = None) -> int:
     except overpass.OverpassError as e:
         console.print(f"[red]Could not fetch the existing platforms from Overpass:[/] {e}")
         return 1
+    # A stop position never carries the GTFS stop (an earlier run, or a person, took it
+    # for a platform): take those tags off. Everything else on it is left alone.
+    cleaned = strip_gtfs_tags(stop_positions)
     console.print(
         f"{len(candidates)} existing platforms found in OSM around it; "
-        f"{len(stop_positions)} stop positions ignored (not touched)"
+        f"{len(stop_positions)} stop positions ignored, "
+        f"{len(cleaned)} of them with gtfs tags to remove"
     )
-    for sp in stop_positions:
-        if "gtfs:stop_id" in sp.tags:  # left by an earlier run that took it for a platform
-            console.print(
-                f"[yellow]node/{sp.id} is a stop position but has gtfs:stop_id="
-                f"{sp.tags['gtfs:stop_id']}: probably put there by mistake[/]"
-            )
+    for sp, removed in cleaned:
+        console.print(
+            f"[yellow]node/{sp.id} is a stop position: removing "
+            + ", ".join(f"{k}={v}" for k, v in removed.items())
+            + "[/]"
+        )
 
     items, new_nodes, changed = plan(
         terminal.platforms,
@@ -454,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
         loose=args.loose,
     )
     report(terminal, items, candidates)
+    changed = changed + [sp for sp, _ in cleaned if sp not in changed]
     console.print(f"{len(new_nodes)} to create, {len(changed)} existing to modify")
     if args.output:
         write_osc(args.output, new_nodes, changed)
