@@ -79,16 +79,23 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
     tag gets `highway=platform` (`highway=bus_stop` is for nodes); an existing `highway` tag is
     never rewritten. Ways tagged only `highway=platform` + `bus=yes` are found too
   - Order of matching: an existing `gtfs:stop_id`, then an existing `ref` equal to the stop's
-    `platform_code` or `stop_code` (ignoring case and spaces), then the nearest platform. A `ref`
-    match wins over a nearer node or way, but must be within twice the search radius, since refs
-    such as `A9` repeat across terminals. These GTFS codes are only used to match: they are never
-    written to the OSM elements
+    `platform_code` or `stop_code` (ignoring case and spaces), then a platform with a very similar
+    `name`, then the nearest platform. A `ref` match wins over a nearer node or way, but must be
+    within twice the search radius, since refs such as `A9` repeat across terminals. These GTFS
+    codes are only used to match: they are never written to the OSM elements
+  - Matching by name is for stops with no id and no ref in OSM, and uses the same wider area as
+    `ref` (twice the search radius). Names are compared without case, accents, punctuation or
+    stopwords (`de`, `da`...), with abbreviations expanded (`R.` is `Rua`, `Av.` is `Avenida`),
+    and need at least 85 % similarity. Short words and numbers must be identical, so
+    `Plataforma C9` never matches `Plataforma C4`. `Terminal X :: Plataforma C9` is also tried as
+    `Plataforma C9`. If two platforms are about equally similar the name is not used, and the
+    nearest platform within the search radius decides
   - Stations (`public_transport=station`, `amenity=bus_station`) are terminal buildings and
     are never matched
   - Overpass mirrors are tried in order; when the last one fails the list starts again from the
     first, two passes in all (`ROUNDS` in `overpass.py`). If every attempt fails, the run stops
     with an error instead of treating it as "no stops found". Each attempt can take up to 60 s,
-    so a run against a fully down service can take several minutes before it stops The same goes for looking up the relations that already
+    so a run against a fully down service can take several minutes before it stops. The same goes for looking up the relations that already
     exist in OSM: a failed lookup aborts, it never turns the route into a new relation
 
 #### Route Options

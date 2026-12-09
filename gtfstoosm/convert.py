@@ -34,6 +34,7 @@ from gtfstoosm.utils import (
     calculate_direction,
     deduplicate_trips,
     format_name,
+    name_similarity,
     string_to_unique_int,
 )
 
@@ -1387,6 +1388,54 @@ class OSMRelationBuilder:
                 best = (key, candidate)
         return best[1] if best else None
 
+    # A name match needs at least this similarity (0 to 1); a second candidate that is
+    # within NAME_MATCH_MARGIN of the best makes the match ambiguous, so it is dropped
+    NAME_MATCH_THRESHOLD = 0.85
+    NAME_MATCH_MARGIN = 0.05
+
+    def _match_by_name(
+        self,
+        candidates: list[OSMNode | OSMWay],
+        stop_row: dict,
+        max_distance: float,
+    ) -> OSMNode | OSMWay | None:
+        """
+        The existing platform whose name is alike the stop's, within `max_distance`.
+        Only for stops that matched neither by gtfs:stop_id nor by ref. A GTFS name
+        such as "Terminal Alvorada :: Plataforma C9" is also tried as "Plataforma C9".
+        Returns None when nothing is similar enough, or when two candidates are
+        about equally similar (then the nearest-platform step decides).
+        """
+        stop_name = str(stop_row.get("name") or "")
+        if not stop_name.strip():
+            return None
+        variants = [stop_name]
+        if "::" in stop_name:
+            variants.append(stop_name.rsplit("::", 1)[-1])
+
+        scored: list[tuple[float, float, bool, OSMNode | OSMWay]] = []
+        for candidate in candidates:
+            name = candidate.tags.get("name", "")
+            if not name:
+                continue
+            distance = self._distance_to(candidate, stop_row["lat"], stop_row["lon"])
+            if distance > max_distance:
+                continue
+            score = max(name_similarity(v, name) for v in variants)
+            if score >= self.NAME_MATCH_THRESHOLD:
+                scored.append((score, distance, isinstance(candidate, OSMWay), candidate))
+        if not scored:
+            return None
+
+        scored.sort(key=lambda s: (-s[0], s[1], s[2]))
+        if len(scored) > 1 and scored[0][0] - scored[1][0] < self.NAME_MATCH_MARGIN:
+            logger.debug(
+                f"  Stop {stop_row['stop_id']}: {len(scored)} platforms with a similar "
+                f"name, not matching by name"
+            )
+            return None
+        return scored[0][3]
+
     def _apply_faithful_stop_tags(self, node: OSMNode | OSMWay, stop_row: dict) -> bool:
         """
         Apply GTFS tags to an existing OSM platform (node or way) using a
@@ -1560,6 +1609,17 @@ class OSMRelationBuilder:
                     logger.debug(
                         f"  Stop {gtfs_stop_id} matched by ref={ref_match.tags.get('ref')} "
                         f"to {self._describe(ref_match)}"
+                    )
+
+            if not closest_node:
+                # Last resort before plain proximity, for stops with no id and no ref in
+                # OSM: a platform with a very similar name, in the same wider area as ref
+                name_match = self._match_by_name(candidates, stop_row, max_distance * 2)
+                if name_match:
+                    closest_node = name_match
+                    logger.debug(
+                        f"  Stop {gtfs_stop_id} matched by name "
+                        f"'{name_match.tags.get('name')}' to {self._describe(name_match)}"
                     )
 
             if not closest_node:

@@ -1,6 +1,8 @@
 import random
 import re
+import unicodedata
 from collections.abc import Iterable, Iterator
+from difflib import SequenceMatcher
 from typing import TypeVar
 
 import atlus
@@ -192,6 +194,65 @@ def format_name(name: str) -> str:
         .replace("<", "&lt;")
         .replace(">", "&gt;")
     )
+
+
+# Brazilian street-name abbreviations, expanded before names are compared
+NAME_ABBREVIATIONS = {
+    "av": "avenida",
+    "r": "rua",
+    "pc": "praca",
+    "pca": "praca",
+    "estr": "estrada",
+    "trav": "travessa",
+    "tv": "travessa",
+    "al": "alameda",
+    "dr": "doutor",
+    "dra": "doutora",
+    "prof": "professor",
+    "profa": "professora",
+    "cel": "coronel",
+    "gen": "general",
+    "pres": "presidente",
+    "sta": "santa",
+    "sto": "santo",
+    "est": "estacao",
+}
+# Words that carry no identity and often come and go ("Rua da Paz" / "Rua Paz")
+NAME_STOPWORDS = {"a", "o", "e", "de", "da", "do", "das", "dos"}
+
+
+def normalize_name(name: str) -> list[str]:
+    """
+    A name as comparable words: no accents or case, punctuation as spaces,
+    abbreviations expanded ("R." -> "rua"), stopwords dropped.
+    """
+    text = unicodedata.normalize("NFKD", name)
+    text = "".join(c for c in text if not unicodedata.combining(c)).casefold()
+    words = re.sub(r"[^a-z0-9]+", " ", text).split()
+    return [
+        NAME_ABBREVIATIONS.get(w, w) for w in words if w not in NAME_STOPWORDS
+    ]
+
+
+def _identifying(words: list[str]) -> set[str]:
+    """Short words and anything with a digit (C9, 4, A): they tell stops apart."""
+    return {w for w in words if len(w) <= 2 or any(c.isdigit() for c in w)}
+
+
+def name_similarity(a: str, b: str) -> float:
+    """
+    How alike two names are, from 0 to 1, after normalizing them. It is 0 whenever
+    the short words or numbers differ: "Plataforma C9" and "Plataforma C4" are 92 %
+    alike as text but are different stops.
+    """
+    words_a, words_b = normalize_name(a), normalize_name(b)
+    if not words_a or not words_b or _identifying(words_a) != _identifying(words_b):
+        return 0.0
+    in_order = SequenceMatcher(None, " ".join(words_a), " ".join(words_b)).ratio()
+    any_order = SequenceMatcher(
+        None, " ".join(sorted(words_a)), " ".join(sorted(words_b))
+    ).ratio()
+    return max(in_order, any_order)
 
 
 def parse_tag_string(tag_string: str) -> dict[str, str]:
