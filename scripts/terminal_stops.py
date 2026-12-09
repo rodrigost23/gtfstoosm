@@ -69,6 +69,19 @@ class Platform:
         code = self.platform_code.strip()
         return code if SHORT_REF.match(code) else ""
 
+    def descriptive_tags(self, ref: bool = True) -> dict[str, str]:
+        """
+        Tags the GTFS can fill besides the basic ones, from what the feed has:
+        ref (platform_code, only when it looks like one: A9, not "Norte") and
+        gtfs:stop_code (the wiki's key for the feed's stop_code column).
+        """
+        tags = {}
+        if ref and self.short_ref:
+            tags["ref"] = self.short_ref
+        if self.stop_code.strip():
+            tags["gtfs:stop_code"] = self.stop_code.strip()
+        return tags
+
 
 @dataclass
 class Terminal:
@@ -219,7 +232,7 @@ def plan(
     ref_radius: float = 40.0,
     move: bool = True,
     max_move: float = 60.0,
-    set_ref: bool = False,
+    ref: bool = True,
     create: bool = True,
     loose: bool = False,
 ) -> tuple[list[Item], list[OSMNode], list[OSMNode | OSMWay]]:
@@ -279,8 +292,7 @@ def plan(
                 "name": p.name,
                 "gtfs:stop_id": p.stop_id,
             }
-            if set_ref and p.short_ref:
-                tags["ref"] = p.short_ref
+            tags.update(p.descriptive_tags(ref))
             node = OSMNode(id=-(len(new_nodes) + 1), lat=p.lat, lon=p.lon, tags=_escape(tags))
             new_nodes.append(node)
             item = Item(p, node, "new", actions=["create"])
@@ -308,8 +320,10 @@ def plan(
             wanted["highway"] = "platform" if isinstance(el, OSMWay) else "bus_stop"
         if "name" not in el.tags:
             wanted["name"] = p.name
-        if set_ref and p.short_ref and "ref" not in el.tags:
-            wanted["ref"] = p.short_ref
+        # ref and gtfs:stop_code only fill a gap: what is already there stays
+        for key, value in p.descriptive_tags(ref).items():
+            if key not in el.tags:
+                wanted[key] = value
         tag_changes = [k for k, v in _escape(wanted).items() if el.tags.get(k) != v]
         for k in tag_changes:
             el.tags[k] = _escape({k: wanted[k]})[k]
@@ -394,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ref-radius", type=float, default=40.0, help="match by ref within this many metres (40)")
     ap.add_argument("--no-move", action="store_true", help="do not move existing nodes to the GTFS position")
     ap.add_argument("--max-move", type=float, default=60.0, help="never move a node farther than this (60 m)")
-    ap.add_argument("--set-ref", action="store_true", help="also add ref=<platform_code> when the platform has none")
+    ap.add_argument("--no-ref", action="store_true", help="do not add ref=<platform_code> (gtfs:stop_code is still added)")
     ap.add_argument("--loose", action="store_true",
                     help="match by proximity even if the OSM platform has a different ref")
     ap.add_argument("--no-create", action="store_true", help="do not create nodes for platforms missing in OSM")
@@ -435,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         ref_radius=args.ref_radius,
         move=not args.no_move,
         max_move=args.max_move,
-        set_ref=args.set_ref,
+        ref=not args.no_ref,
         create=not args.no_create,
         loose=args.loose,
     )

@@ -36,7 +36,7 @@ def test_creates_a_node_when_the_platform_is_missing():
     assert items[0].how == "new" and not changed
     assert new[0].tags["gtfs:stop_id"] == "s1"
     assert new[0].tags["highway"] == "bus_stop" and new[0].id < 0
-    assert "ref" not in new[0].tags
+    assert new[0].tags["ref"] == "A9"
 
 
 def test_no_create_leaves_it_out():
@@ -44,9 +44,34 @@ def test_no_create_leaves_it_out():
     assert items[0].how == "none" and not new
 
 
-def test_set_ref_adds_only_a_short_ref():
-    _, new, _ = _run([_p("s1", "A9"), _p("s2", "Norte")], [], set_ref=True)
+def test_ref_is_only_a_short_platform_code():
+    _, new, _ = _run([_p("s1", "A9"), _p("s2", "Norte")], [])
     assert new[0].tags["ref"] == "A9" and "ref" not in new[1].tags
+
+
+def test_no_ref_flag():
+    _, new, _ = _run([_p("s1", "A9")], [], ref=False)
+    assert "ref" not in new[0].tags
+
+
+def test_stop_code_goes_to_gtfs_stop_code():
+    p = _p("s1", "A9")
+    p.stop_code = "TALA09"
+    _, new, _ = _run([p], [], ref=False)
+    assert new[0].tags["gtfs:stop_code"] == "TALA09" and "ref" not in new[0].tags
+    _, new, _ = _run([_p("s2", "A9")], [])
+    assert "gtfs:stop_code" not in new[0].tags  # the feed has none
+
+
+def test_existing_platform_keeps_its_ref_and_gets_the_missing_ones():
+    p = _p("s1", "A9")
+    p.stop_code = "TALA09"
+    mine = _n(1, 1.0, highway="bus_stop", ref="A9")  # same ref: not touched
+    _run([p], [mine])
+    assert mine.tags["ref"] == "A9" and mine.tags["gtfs:stop_code"] == "TALA09"
+    bare = _n(2, 1.0, highway="bus_stop")
+    _run([p], [bare])
+    assert bare.tags["ref"] == "A9" and bare.tags["gtfs:stop_code"] == "TALA09"
 
 
 def test_existing_node_gets_the_stop_id_and_is_moved():
