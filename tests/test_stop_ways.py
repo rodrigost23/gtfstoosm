@@ -246,3 +246,66 @@ class TestTaggingAndOutput:
         second = (tmp_path / "o-002.osc").read_text()
         assert '<way id="900"' in first
         assert "<way" not in second
+
+
+class TestMatchByRef:
+    """platform_code/stop_code only help to match; they are never written."""
+
+    @staticmethod
+    def _stop(**codes):
+        data = {"stop_id": ["s1"], "lat": [A[0]], "lon": [A[1]], "name": ["Terminal :: A9"]}
+        data.update({k: [v] for k, v in codes.items()})
+        return pl.DataFrame(data)
+
+    def test_matching_ref_wins_over_a_nearer_platform(self):
+        near = _node(1, A[0], A[1])  # on top of the stop, no ref
+        way = _way(2, [(A[0], A[1] - 0.00004), (A[0], A[1] - 0.00008)],
+                   {"highway": "platform", "bus": "yes", "ref": "A9"})  # ~3-7 m away
+        _, found, _ = _run([near, way], self._stop(platform_code="A9"), radius=10.0)
+        assert [f.id for f in found] == [2]
+        assert isinstance(found[0], OSMWay)
+
+    def test_ignores_case_and_spaces(self):
+        near = _node(1, A[0], A[1])
+        other = _node(2, A[0], A[1] - 0.00005, {"highway": "bus_stop", "ref": " a9 "})
+        _, found, _ = _run([near, other], self._stop(platform_code="A9"), radius=10.0)
+        assert [f.id for f in found] == [2]
+
+    def test_stop_code_is_used_too(self):
+        near = _node(1, A[0], A[1])
+        other = _node(2, A[0], A[1] - 0.00005, {"highway": "bus_stop", "ref": "TALA09"})
+        _, found, _ = _run([near, other], self._stop(stop_code="TALA09"), radius=10.0)
+        assert [f.id for f in found] == [2]
+
+    def test_a_far_platform_with_the_same_ref_is_not_used(self):
+        # same ref in another terminal, 100 m away: the nearby one is taken
+        near = _node(1, A[0], A[1])
+        far = _node(2, A[0], A[1] - 0.001, {"highway": "bus_stop", "ref": "A9"})
+        _, found, _ = _run([near, far], self._stop(platform_code="A9"), radius=10.0)
+        assert [f.id for f in found] == [1]
+
+    def test_gtfs_stop_id_still_has_priority(self):
+        by_id = _node(1, A[0], A[1] - 0.00005,
+                      {"highway": "bus_stop", "gtfs:stop_id": "s1"})
+        by_ref = _node(2, A[0], A[1], {"highway": "bus_stop", "ref": "A9"})
+        _, found, _ = _run([by_id, by_ref], self._stop(platform_code="A9"), radius=10.0)
+        assert [f.id for f in found] == [1]
+
+    def test_without_ref_columns_it_is_plain_proximity(self):
+        near = _node(1, A[0], A[1])
+        _, found, _ = _run([near], _stops(("s1", A[0], A[1])), radius=10.0)
+        assert [f.id for f in found] == [1]
+
+    def test_the_ref_is_never_written_to_the_platform(self):
+        other = _node(2, A[0], A[1], {"highway": "bus_stop", "name": "X"})
+        builder, found, _ = _run([other], self._stop(platform_code="A9", stop_code="TALA09"), radius=10.0)
+        assert "ref" not in found[0].tags
+        assert not any("A9" in v or "TALA09" in v for v in found[0].tags.values())
+
+    def test_locations_carry_the_ref_columns(self):
+        stops = pl.DataFrame({
+            "stop_id": ["s1"], "stop_lat": [-22.9], "stop_lon": [-43.2],
+            "stop_name": ["X"], "platform_code": ["A9"], "stop_code": [None],
+        })
+        out = OSMRelationBuilder()._get_stop_locations(["s1"], stops)
+        assert out["platform_code"].to_list() == ["A9"]

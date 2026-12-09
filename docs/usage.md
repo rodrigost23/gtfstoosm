@@ -75,6 +75,11 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
     member with `role=platform`, and gets the same GTFS tags as a node. A way with no `highway`
     tag gets `highway=platform` (`highway=bus_stop` is for nodes); an existing `highway` tag is
     never rewritten. Ways tagged only `highway=platform` + `bus=yes` are found too
+  - Order of matching: an existing `gtfs:stop_id`, then an existing `ref` equal to the stop's
+    `platform_code` or `stop_code` (ignoring case and spaces), then the nearest platform. A `ref`
+    match wins over a nearer node or way, but must be within twice the search radius, since refs
+    such as `A9` repeat across terminals. These GTFS codes are only used to match: they are never
+    written to the OSM elements
   - Stations (`public_transport=station`, `amenity=bus_station`) are terminal buildings and
     are never matched
   - If Overpass cannot be reached (every mirror failed) the run stops with an error instead of

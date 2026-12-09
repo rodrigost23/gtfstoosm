@@ -1339,6 +1339,36 @@ class OSMRelationBuilder:
                 return 0.0
         return best
 
+    def _match_by_ref(
+        self,
+        candidates: list[OSMNode | OSMWay],
+        stop_row: dict,
+        max_distance: float,
+    ) -> OSMNode | OSMWay | None:
+        """
+        The nearest candidate (within `max_distance`) whose `ref` equals the stop's
+        platform_code or stop_code, ignoring case and spaces. A node wins a tie.
+        """
+        refs = {
+            str(stop_row[c]).strip().casefold()
+            for c in ("platform_code", "stop_code")
+            if stop_row.get(c) not in (None, "") and str(stop_row[c]).strip()
+        }
+        if not refs:
+            return None
+        best: tuple[tuple[float, bool], OSMNode | OSMWay] | None = None
+        for candidate in candidates:
+            ref = candidate.tags.get("ref", "").strip().casefold()
+            if not ref or ref not in refs:
+                continue
+            key = (
+                self._distance_to(candidate, stop_row["lat"], stop_row["lon"]),
+                isinstance(candidate, OSMWay),
+            )
+            if key[0] <= max_distance and (best is None or key < best[0]):
+                best = (key, candidate)
+        return best[1] if best else None
+
     def _apply_faithful_stop_tags(self, node: OSMNode | OSMWay, stop_row: dict) -> bool:
         """
         Apply GTFS tags to an existing OSM platform (node or way) using a
@@ -1491,6 +1521,18 @@ class OSMRelationBuilder:
                     logger.debug(f"  Stop {gtfs_stop_id} matched by gtfs:stop_id to {self._describe(id_match)}")
 
             if not closest_node:
+                # Next: an existing platform whose ref equals the stop's short ref
+                # (platform_code/stop_code). It wins over a nearer platform, node or
+                # way, but must still be close: refs like "A9" repeat across terminals.
+                ref_match = self._match_by_ref(candidates, stop_row, max_distance * 2)
+                if ref_match:
+                    closest_node = ref_match
+                    logger.debug(
+                        f"  Stop {gtfs_stop_id} matched by ref={ref_match.tags.get('ref')} "
+                        f"to {self._describe(ref_match)}"
+                    )
+
+            if not closest_node:
                 # Nearest by distance to the node, or to the way's line itself (never its
                 # centre: a long platform, or a stop at the corner of a terminal, would be far
                 # from it). On a tie a node wins over a way.
@@ -1624,7 +1666,12 @@ class OSMRelationBuilder:
         # Join with stops data and sort by original order
         # Ensure stops is lazy
         stops_lf = stops if isinstance(stops, pl.LazyFrame) else stops.lazy()
-        
+
+        # Short refs of the stop (e.g. platform A9): used only to match existing
+        # OSM platforms, never written. Optional columns of the feed.
+        available = stops_lf.collect_schema().names()
+        ref_columns = [c for c in ("platform_code", "stop_code") if c in available]
+
         stop_locations = (
             stop_ids_df.join(
                 stops_lf.select(
@@ -1633,6 +1680,7 @@ class OSMRelationBuilder:
                         "stop_lat",
                         "stop_lon",
                         "stop_name",
+                        *[pl.col(c).cast(pl.Utf8) for c in ref_columns],
                     ]
                 ),
                 on="stop_id",
@@ -1645,6 +1693,7 @@ class OSMRelationBuilder:
                     pl.col("stop_lat").cast(pl.Float64).alias("lat"),
                     pl.col("stop_lon").cast(pl.Float64).alias("lon"),
                     pl.col("stop_name").alias("name"),
+                    *ref_columns,
                 ]
             )
         ).collect()
