@@ -308,3 +308,28 @@ def test_a_name_with_xml_characters_is_escaped_when_it_replaces():
     node = _n(1, 1.0, highway="bus_stop", name="old")
     _run([_p("s1", "A9", name='A & "B"')], [node])
     assert node.tags["name"] == "A &amp; &quot;B&quot;"
+
+
+def test_no_ways_never_matches_a_way():
+    way = OSMWay(id=7, version=1, nodes=[1, 2], geometry=[(LAT, LON), (LAT, LON - 0.00004)],
+                 tags={"public_transport": "platform", "gtfs:stop_id": "s1"})  # would match by id
+    way.original_tags = dict(way.tags)
+    items, new, _ = _run([_p("s1", "A9")], [way], ways=False)
+    assert items[0].how == "new" and len(new) == 1
+    items, new, _ = _run([_p("s1", "A9")], [way])  # default: the way is the stop
+    assert items[0].element is way and not new
+
+
+def test_no_ways_still_matches_nodes_and_takes_the_id_off_a_stamped_way():
+    line = _line(**{"gtfs:stop_id": "s1"})
+    node = _n(1, 1.0, highway="bus_stop")
+    items, new, changed = _run([_p("s1", "A9")], [line, node], ways=False)
+    assert items[0].element is node and not new
+    assert "gtfs:stop_id" not in line.tags and line in changed
+    assert node.tags["gtfs:stop_id"] == "s1"
+
+
+def test_no_ways_does_not_point_at_a_way_as_a_rival():
+    line = _line()
+    items, new, _ = _run([_p("s1", "C9")], [line], ways=False)
+    assert items[0].how == "new" and items[0].actions == ["create"]

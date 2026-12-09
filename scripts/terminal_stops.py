@@ -274,12 +274,18 @@ def plan(
     ref: bool = True,
     create: bool = True,
     loose: bool = False,
+    ways: bool = True,
 ) -> tuple[list[Item], list[OSMNode], list[OSMNode | OSMWay]]:
     """
     Pair platforms with existing elements and apply the changes in place.
     Returns the items, the new nodes, and the existing elements that were changed.
     """
     distance = OSMRelationBuilder()._distance_to
+    # ways=False (--no-ways): platform lines are never matched, only nodes are; they are
+    # still looked at below, to take a stamped gtfs:stop_id off them
+    every_candidate = candidates
+    if not ways:
+        candidates = [c for c in candidates if not isinstance(c, OSMWay)]
     pairs = []
     for i, p in enumerate(platforms):
         for j, c in enumerate(candidates):
@@ -391,7 +397,7 @@ def plan(
     for item in items:
         if not isinstance(item.element, OSMNode):
             continue
-        for way in candidates:
+        for way in every_candidate:
             if (
                 isinstance(way, OSMWay)
                 and way.tags.get("gtfs:stop_id") == item.platform.stop_id
@@ -468,6 +474,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-move", action="store_true", help="do not move existing nodes to the GTFS position")
     ap.add_argument("--max-move", type=float, default=60.0, help="never move a node farther than this (60 m)")
     ap.add_argument("--no-ref", action="store_true", help="do not add ref=<platform_code> (gtfs:stop_code is still added)")
+    ap.add_argument("--no-ways", action="store_true",
+                    help="never match a way (platform lines, e.g. Terminal Gentileza): only nodes")
     ap.add_argument("--loose", action="store_true",
                     help="match by proximity even if the OSM platform has a different ref")
     ap.add_argument("--no-create", action="store_true", help="do not create nodes for platforms missing in OSM")
@@ -515,8 +523,11 @@ def main(argv: list[str] | None = None) -> int:
         ref=not args.no_ref,
         create=not args.no_create,
         loose=args.loose,
+        ways=not args.no_ways,
     )
-    report(terminal, items, candidates)
+    # with --no-ways the ways were not in the running, so they are not "left over" either
+    left_pool = [c for c in candidates if not (args.no_ways and isinstance(c, OSMWay))]
+    report(terminal, items, left_pool)
     changed = changed + [sp for sp, _ in cleaned if sp not in changed]
     console.print(f"{len(new_nodes)} to create, {len(changed)} existing to modify")
     if args.output:
