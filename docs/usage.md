@@ -85,8 +85,10 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
     written to the OSM elements
   - Stations (`public_transport=station`, `amenity=bus_station`) are terminal buildings and
     are never matched
-  - If Overpass cannot be reached (every mirror failed) the run stops with an error instead of
-    treating it as "no stops found". The same goes for looking up the relations that already
+  - Overpass mirrors are tried in order; when the last one fails the list starts again from the
+    first, two passes in all (`ROUNDS` in `overpass.py`). If every attempt fails, the run stops
+    with an error instead of treating it as "no stops found". Each attempt can take up to 60 s,
+    so a run against a fully down service can take several minutes before it stops The same goes for looking up the relations that already
     exist in OSM: a failed lookup aborts, it never turns the route into a new relation
 
 #### Route Options

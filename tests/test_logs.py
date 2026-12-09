@@ -94,10 +94,12 @@ class TestOverpassReasons:
 
     def test_message_is_short_and_lists_the_mirrors_in_the_attribute(self):
         e = self._fail(requests.ConnectionError("HTTPSConnectionPool(host=..., port=443): Max retries"))
-        assert str(e) == "all 2 Overpass mirrors failed"
+        assert str(e) == "all 2 Overpass mirrors failed, 2 round(s) each"
         assert e.errors == [
-            "one.example: connection failed",
-            "two.example: connection failed",
+            "one.example (round 1): connection failed",
+            "two.example (round 1): connection failed",
+            "one.example (round 2): connection failed",
+            "two.example (round 2): connection failed",
         ]
 
     def test_timeouts_and_bad_bodies_get_plain_reasons(self):
@@ -109,14 +111,48 @@ class TestOverpassReasons:
             self._fail(requests.Timeout("x"))
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert warnings == [
-            "Overpass mirror one.example failed: timed out",
-            "Overpass mirror two.example failed: timed out",
+            "Overpass mirror one.example failed (round 1 of 2): timed out",
+            "Overpass mirror two.example failed (round 1 of 2): timed out",
+            "Overpass mirror one.example failed (round 2 of 2): timed out",
+            "Overpass mirror two.example failed (round 2 of 2): timed out",
         ]
 
     def test_it_is_an_expected_error(self):
         from gtfstoosm.errors import ExpectedError
 
         assert issubclass(overpass.OverpassError, ExpectedError)
+
+    def test_a_mirror_that_fails_is_tried_again_after_the_last_one(self):
+        ok = requests.Response()
+        ok.status_code = 200
+        ok._content = b'{"elements": []}'
+        # A fails, B fails, A fails again, B answers on its second try
+        responses = [requests.Timeout("x"), requests.Timeout("x"), requests.Timeout("x"), ok]
+        calls = []
+
+        def post(url, **kwargs):
+            calls.append(url)
+            r = responses.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        with patch("gtfstoosm.overpass.requests.post", side_effect=post):
+            assert overpass.query("q", endpoints=["https://one.example/api", "https://two.example/api"]) == {"elements": []}
+        assert calls == [
+            "https://one.example/api",
+            "https://two.example/api",
+            "https://one.example/api",
+            "https://two.example/api",
+        ]
+
+    def test_a_single_round_tries_each_mirror_once(self):
+        import pytest
+
+        with patch("gtfstoosm.overpass.requests.post", side_effect=requests.Timeout("x")) as post:
+            with pytest.raises(overpass.OverpassError):
+                overpass.query("q", endpoints=["https://one.example/api", "https://two.example/api"], rounds=1)
+        assert post.call_count == 2
 
 
 def _stops(*rows):
