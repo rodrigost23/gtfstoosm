@@ -157,12 +157,30 @@ def test_the_name_is_escaped_for_the_xml():
     assert new[0].tags["name"] == "A &amp; &quot;B&quot;"
 
 
+FOOTWAY = {"highway": "footway", "public_transport": "platform"}
+ROAD = {"highway": "service", "oneway": "yes"}
+
+
 def test_stop_positions_are_told_apart_from_platforms():
     is_sp = ts.is_stop_position
-    assert is_sp({"public_transport": "stop_position", "highway": "bus_stop"}, on_way=False)
-    assert is_sp({"highway": "bus_stop", "bus": "yes"}, on_way=True)  # on a way, not a platform
-    assert not is_sp({"highway": "bus_stop", "public_transport": "platform"}, on_way=True)
-    assert not is_sp({"highway": "bus_stop"}, on_way=False)  # alone, off any way
+    stop = {"public_transport": "stop_position", "highway": "bus_stop"}
+    bare = {"highway": "bus_stop", "bus": "yes"}
+    # on a road: a stop position, unless it says it is a platform
+    assert is_sp(stop, [ROAD]) and is_sp(bare, [ROAD])
+    assert not is_sp({"highway": "bus_stop", "public_transport": "platform"}, [ROAD])
+    # on a footway: the platform, even when tagged stop_position
+    assert not is_sp(stop, [FOOTWAY]) and not is_sp(bare, [FOOTWAY])
+    # on a footway AND a road (a junction): the road wins
+    assert is_sp(bare, [FOOTWAY, ROAD])
+    # on no way: only an explicit stop_position is one
+    assert is_sp(stop, []) and not is_sp(bare, [])
+
+
+def test_what_is_a_road():
+    assert ts.is_road({"highway": "service"}) and ts.is_road({"highway": "primary"})
+    assert ts.is_road({"railway": "tram"})
+    assert not any(ts.is_road({"highway": h}) for h in ("footway", "pedestrian", "path", "steps"))
+    assert not ts.is_road({"building": "yes"}) and not ts.is_road({})
 
 
 def test_gtfs_tags_are_taken_off_stop_positions_and_nothing_else():
@@ -187,22 +205,44 @@ def test_the_cleaned_node_is_written_as_a_modify(tmp_path):
     assert 'k="public_transport" v="stop_position"' in text
 
 
-def test_fetch_ignores_stop_positions():
-    elements = [
-        {"type": "node", "id": 1, "version": 1, "lat": LAT, "lon": LON,
-         "tags": {"highway": "bus_stop", "public_transport": "stop_position"}},
-        {"type": "node", "id": 2, "version": 1, "lat": LAT, "lon": LON,
-         "tags": {"highway": "bus_stop"}},  # a vertex of a way below
-        {"type": "node", "id": 3, "version": 1, "lat": LAT, "lon": LON,
-         "tags": {"highway": "bus_stop", "public_transport": "platform"}},
-        {"type": "way", "id": 50, "nodes": [2, 9]},  # skeleton only: lists the vertices
-    ]
+def _fetch(elements):
     from unittest.mock import patch
 
     with patch.object(ts.overpass, "query", return_value={"elements": elements}):
-        candidates, vertices, ignored = ts.fetch_candidates([_p("s1", "A9")], 50.0)
+        return ts.fetch_candidates([_p("s1", "A9")], 50.0)
+
+
+def _node_el(node_id, **tags):
+    return {"type": "node", "id": node_id, "version": 1, "lat": LAT, "lon": LON, "tags": tags}
+
+
+def test_fetch_ignores_stop_positions_on_roads():
+    elements = [
+        _node_el(1, highway="bus_stop", public_transport="stop_position"),  # on no way
+        _node_el(2, highway="bus_stop"),  # on the road below
+        _node_el(3, highway="bus_stop", public_transport="platform"),
+        {"type": "way", "id": 50, "nodes": [2, 9], "tags": ROAD},  # parent, no version
+    ]
+    candidates, vertices, ignored = _fetch(elements)
     assert [c.id for c in candidates] == [3]
     assert sorted(n.id for n in ignored) == [1, 2] and vertices == {2, 9}
+
+
+def test_a_node_on_a_footway_is_a_platform_even_if_tagged_stop_position():
+    elements = [
+        _node_el(1, highway="bus_stop", public_transport="stop_position", bus="yes"),
+        _node_el(2, highway="bus_stop"),
+        {"type": "way", "id": 50, "nodes": [1, 2], "tags": {"highway": "footway"}},
+    ]
+    candidates, _, ignored = _fetch(elements)
+    assert sorted(c.id for c in candidates) == [1, 2] and not ignored
+
+
+def test_the_wrong_tag_of_such_a_node_is_fixed_by_the_plan():
+    node = _n(1, 0.5, highway="bus_stop", public_transport="stop_position", bus="yes")
+    items, _, changed = _run([_p("s1", "A9")], [node], vertices={1})
+    assert node.tags["public_transport"] == "platform"
+    assert changed == [node] and "public_transport" in "".join(items[0].actions)
 
 
 def test_find_terminal_ignores_accents_and_case():

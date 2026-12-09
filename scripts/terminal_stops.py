@@ -139,14 +139,30 @@ def find_terminal(terminals: list[Terminal], query: str) -> Terminal:
 # ----------------------------------------------------------------- OSM ----
 
 
-def is_stop_position(tags: dict[str, str], on_way: bool) -> bool:
+PEDESTRIAN = {"footway", "pedestrian", "path", "steps", "corridor"}
+
+
+def is_road(way_tags: dict[str, str]) -> bool:
+    """A way vehicles run on (or a railway): a node on it can be a stop position."""
+    return way_tags.get("highway", "") not in PEDESTRIAN | {""} or "railway" in way_tags
+
+
+def is_stop_position(tags: dict[str, str], parent_ways: list[dict[str, str]]) -> bool:
     """
-    A node that marks where the bus stops on the road, not the platform: tagged
-    public_transport=stop_position, or a node on a way that is not itself tagged
-    as a platform. These are never platforms, so they are left alone.
+    A node that marks where the bus stops on the road, not the platform. Which one
+    it is depends on the way it sits on:
+      - on a road: a stop position, unless it is tagged public_transport=platform
+      - only on pedestrian ways/areas (a footway along the platform): it is the
+        platform, whatever its public_transport tag says (it is fixed later)
+      - on no way at all: a stop position only if it is tagged as one
+    Stop positions are never platforms, so they are left alone.
     """
     kind = tags.get("public_transport")
-    return kind == "stop_position" or (on_way and kind != "platform")
+    if any(is_road(w) for w in parent_ways):
+        return kind != "platform"
+    if parent_ways:
+        return False
+    return kind == "stop_position"
 
 
 GTFS_KEYS = ("gtfs:stop_id", "gtfs:stop_code")
@@ -192,15 +208,20 @@ def fetch_candidates(
     .c out meta geom;
     node.c->.n;
     way(bn.n);
-    out skel;
+    out body;
     """
     elements = overpass.query(query, timeout=60).get("elements", [])
 
     candidates: list[OSMNode | OSMWay] = []
     stop_positions: list[OSMNode] = []
-    vertices = {
-        int(n) for el in elements if el.get("type") == "way" for n in el.get("nodes", [])
-    }
+    # the tags of every way a node sits on: they tell a footway platform from a road
+    parents: dict[int, list[dict[str, str]]] = {}
+    for el in elements:
+        if el.get("type") == "way":
+            way_tags = {str(k): str(v) for k, v in el.get("tags", {}).items()}
+            for n in el.get("nodes", []):
+                parents.setdefault(int(n), []).append(way_tags)
+    vertices = set(parents)
     for el in elements:
         tags = {str(k): str(v) for k, v in el.get("tags", {}).items()}
         if "version" not in el or OSMRelationBuilder._is_station(tags):
@@ -216,7 +237,7 @@ def fetch_candidates(
         }
         if el["type"] == "node":
             candidate: OSMNode | OSMWay = OSMNode(lat=el["lat"], lon=el["lon"], **meta)
-            if is_stop_position(tags, int(el["id"]) in vertices):
+            if is_stop_position(tags, parents.get(int(el["id"]), [])):
                 stop_positions.append(candidate)
                 continue
         else:
