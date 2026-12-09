@@ -174,6 +174,9 @@ class OSMRelationBuilder:
             "public_transport:version",
         }
 
+        # Never overwritten, but added when the relation has none
+        schedule_tags = {"opening_hours", "interval", "interval:conditional"}
+
         # Tags that we NEVER overwrite (manual curation)
         never_overwrite = {
             "name",
@@ -202,7 +205,8 @@ class OSMRelationBuilder:
         for k, v in gtfs_tags.items():
             if k in always_overwrite:
                 merged[k] = v
-            elif k in add_if_missing:
+            elif k in add_if_missing or k in schedule_tags:
+                # a hand-mapped schedule is kept, but an empty one is filled in
                 if k not in merged:
                     merged[k] = v
             elif k not in never_overwrite:

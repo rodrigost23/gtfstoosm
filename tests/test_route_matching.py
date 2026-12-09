@@ -51,6 +51,34 @@ def _four_variants():
     ]
 
 
+class TestScheduleTagsOnMatchedRelations:
+    GTFS = {
+        "name": "Route 22 Generated",
+        "opening_hours": "Mo-Su 04:20-24:00",
+        "interval": "6",
+    }
+
+    def test_missing_schedule_is_added_to_an_existing_relation(self):
+        merged = OSMRelationBuilder()._merge_tags({"name": "BRT 22", "ref": "22"}, self.GTFS)
+        assert merged["opening_hours"] == "Mo-Su 04:20-24:00"
+        assert merged["interval"] == "6"
+
+    def test_a_hand_mapped_schedule_is_never_overwritten(self):
+        mapped = {"name": "BRT 22", "opening_hours": "Mo-Fr 06:00-20:00", "interval": "10"}
+        merged = OSMRelationBuilder()._merge_tags(mapped, self.GTFS)
+        assert merged["opening_hours"] == "Mo-Fr 06:00-20:00"
+        assert merged["interval"] == "10"
+
+    def test_only_the_missing_one_is_filled_in(self):
+        merged = OSMRelationBuilder()._merge_tags({"opening_hours": "24/7"}, self.GTFS)
+        assert merged["opening_hours"] == "24/7"
+        assert merged["interval"] == "6"
+
+    def test_name_is_still_never_filled_or_overwritten(self):
+        merged = OSMRelationBuilder()._merge_tags({"name": "BRT 22"}, self.GTFS)
+        assert merged["name"] == "BRT 22"
+
+
 class TestLookupBox:
     """The lookup of existing relations covers the line, not the whole feed."""
 

@@ -39,7 +39,8 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
   - **No tag is ever deleted.** If GTFS does not compute an interval, a hand-mapped `interval` or `interval:conditional` stays as it is
   - `opening_hours` runs from the first departure to the last arrival of the variant, per group of days; for frequency-based trips it runs from the start to the end of the frequency windows. Sunday always carries `PH` (`Su,PH`, `Sa-Su,PH`)
   - `interval` is the dominant headway (the one that covers most service time), from `frequencies.txt` when the feed has it, otherwise from the gaps between departures at the first stop. `interval:conditional` is never generated, and an existing one is left untouched
-  - Variants are matched to existing relations by `gtfs:shape_id`, `gtfs:route_id`, name, or `from`/`to`
+  - Variants are matched to existing relations by `gtfs:shape_id`, then by shared stops and direction, `from`/`to`, and finally `gtfs:route_id` or name. Two directions of a line are never paired
+  - In the normal mode (without `--tags-only`) an existing relation keeps its `opening_hours`, `interval` and `interval:conditional` untouched, but gets the GTFS ones when it has none
   - Cannot be combined with `--add-missing-stops`, `--exclude-stops` or `--exclude-routes`
   - Combine with `--relation-tags` to set extra tags such as `network:wikidata`
 
