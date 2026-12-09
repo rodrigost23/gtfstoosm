@@ -65,6 +65,7 @@ class Trip(BaseModel):
     route_id: str | int
     shape_id: str | int
     stops: list[str | int]
+    direction_id: int | None = None  # GTFS direction_id (0 outbound, 1 inbound)
 
 
 def string_to_unique_int(text: str, max_int: int = 2**31 - 1) -> int:

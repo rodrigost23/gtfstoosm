@@ -51,6 +51,107 @@ def _four_variants():
     ]
 
 
+class TestRouteName:
+    name = staticmethod(OSMRelationBuilder._route_name)
+
+    def test_ref_name_and_description_in_parentheses(self):
+        assert (
+            self.name("11", "Santa Cruz - Terminal Alvorada", "Parador")
+            == "11 Santa Cruz - Terminal Alvorada (Parador)"
+        )
+
+    def test_no_route_prefix(self):
+        assert not self.name("11", "A - B", "Parador").startswith("Route")
+
+    def test_without_a_description_there_are_no_parentheses(self):
+        assert self.name("11", "A - B", "") == "11 A - B"
+        assert self.name("11", "A - B", None) == "11 A - B"
+
+    def test_the_description_stays_last_after_the_direction(self):
+        assert self.name("11", "A - B", "Expresso", "NE") == "11 A - B NE (Expresso)"
+
+    def test_missing_parts_are_left_out(self):
+        assert self.name("", "A - B", "") == "A - B"
+        assert self.name("11", None, None) == "11"
+
+    def test_the_feeds_text_is_kept_not_reformatted(self):
+        # format_name would give "Av. Brasil-Centro" -> "Avenue Brasil-Centro"
+        assert self.name("5", "Av. Brasil - Centro", "") == "5 Av. Brasil - Centro"
+        assert self.name("5", "TERMINAL ALVORADA", "") == "5 TERMINAL ALVORADA"
+
+    def test_extra_spaces_are_collapsed(self):
+        assert self.name(" 11 ", "A   -  B ", " Parador ") == "11 A - B (Parador)"
+
+    def test_characters_that_break_the_xml_are_escaped(self):
+        assert self.name("1", 'A & B <"x">', "") == "1 A &amp; B &lt;&quot;x&quot;&gt;"
+
+
+class TestVariantOrderInTheMaster:
+    """Fullest variant first, outbound before inbound, so the pairs alternate."""
+
+    @staticmethod
+    def _master_members(variants):
+        """variants: (shape_id, stops, direction_id); returns shape ids in master order."""
+        import polars as pl
+        from unittest.mock import patch
+
+        b = OSMRelationBuilder()
+        rels = {}
+        for i, (shape, stops, direction) in enumerate(variants):
+            rel = OSMRelation(
+                id=-(i + 1), tags={"type": "route", "ref": "11", "gtfs:shape_id": shape}
+            )
+            b.relations.append(rel)
+            b._variant_order[id(rel)] = (
+                -stops,
+                b._direction_rank(direction),
+                shape,
+            )
+            rels[rel.id] = shape
+        gtfs = {
+            "stops": pl.DataFrame({"stop_id": ["s"], "stop_lat": [-22.9], "stop_lon": [-43.2]}),
+            "routes": pl.DataFrame(
+                {
+                    "route_id": ["R11"],
+                    "route_short_name": ["11"],
+                    "route_long_name": ["A - B"],
+                    "route_desc": ["Parador"],
+                    "route_type": [3],
+                }
+            ),
+        }
+        with patch("gtfstoosm.overpass.query", return_value={"elements": []}):
+            b.build_route_masters(gtfs)
+        master = next(r for r in b.relations if r.tags.get("type") == "route_master")
+        return [rels[m.ref] for m in master.members], master
+
+    def test_pairs_alternate_with_the_fullest_first(self):
+        # the order in which the feed happened to list them is scrambled
+        order, _ = self._master_members(
+            [("iksw", 19, 1), ("oi19", 19, 0), ("4s1f", 35, 1), ("eeg0", 35, 0)]
+        )
+        assert order == ["eeg0", "4s1f", "oi19", "iksw"]
+
+    def test_result_does_not_depend_on_the_input_order(self):
+        data = [("a", 9, 0), ("b", 9, 1), ("c", 6, 0), ("d", 6, 1)]
+        forward, _ = self._master_members(data)
+        backward, _ = self._master_members(list(reversed(data)))
+        assert forward == backward == ["a", "b", "c", "d"]
+
+    def test_unknown_direction_goes_after_known_ones_of_the_same_size(self):
+        order, _ = self._master_members([("x", 9, None), ("y", 9, 1), ("z", 9, 0)])
+        assert order == ["z", "y", "x"]
+
+    def test_master_name_follows_the_same_format(self):
+        _, master = self._master_members([("a", 9, 0)])
+        assert master.tags["name"] == "11 A - B (Parador)"
+
+    def test_direction_id_is_read_from_the_feed(self):
+        as_dir = OSMRelationBuilder._as_direction
+        assert as_dir("1") == 1 and as_dir(0) == 0
+        assert as_dir(None) is None and as_dir("") is None
+
+
 class TestScheduleTagsOnMatchedRelations:
     GTFS = {
         "name": "Route 22 Generated",

@@ -103,6 +103,8 @@ class OSMRelationBuilder:
         # Existing platforms (nodes or ways) that got GTFS tags and go in <modify>
         self.modified_stops: list[OSMNode | OSMWay] = []
         self.written_files: list[str] = []
+        # sort key of each variant relation (by object identity) for its master
+        self._variant_order: dict[int, tuple[int, int, str]] = {}
         # (min_lat, min_lon, max_lat, max_lon) of the stops of every variant of a
         # ref, so the lookup of existing relations covers the line and not the city
         self._route_extent: dict[str, tuple[float, float, float, float]] = {}
@@ -237,6 +239,42 @@ class OSMRelationBuilder:
             )
         return routes_lf
 
+    @staticmethod
+    def _route_name(
+        ref: object, long_name: object, desc: object = "", direction: str = ""
+    ) -> str:
+        """
+        Name straight from the GTFS: "<ref> <long name> [direction] (<description>)",
+        e.g. "11 Santa Cruz - Terminal Alvorada (Parador)". Parts that are empty
+        are left out. The texts are the feed's own, only with the spaces tidied
+        (format_name would drop the spaces around "-" and turn "Av." into "Avenue").
+        """
+
+        def clean(text: object) -> str:
+            text = " ".join(str(text or "").split())
+            # tag values are written to the XML as they are
+            for char, entity in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ('"', "&quot;")):
+                text = text.replace(char, entity)
+            return text
+
+        base = " ".join(
+            part for part in (clean(ref), clean(long_name), direction) if part
+        )
+        description = clean(desc)
+        return f"{base} ({description})" if description else base
+
+    @staticmethod
+    def _as_direction(value: object) -> int | None:
+        try:
+            return int(str(value))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _direction_rank(direction_id: int | None) -> int:
+        """Outbound (0) first, then inbound (1), then unknown."""
+        return direction_id if direction_id in (0, 1) else 2
+
     # Up to this many selected routes are listed one per line
     SELECTION_LIST_MAX = 15
 
@@ -344,7 +382,9 @@ class OSMRelationBuilder:
             # Fallback: independent per-route queries, in parallel. Kept small by
             # default to be gentle on the public mirrors.
             def _lookup(row: dict) -> dict:
-                name = f"Route {row['route_short_name']} {row['route_long_name']}".strip()
+                name = self._route_name(
+                    row["route_short_name"], row["route_long_name"], row.get("route_desc")
+                )
                 ref = str(row["route_short_name"])
                 return self._find_existing_routes(
                     ref, name, self._route_bbox(ref, bbox), str(row["route_id"])
@@ -374,7 +414,11 @@ class OSMRelationBuilder:
         for unique_route in route_rows:
             route_ref = str(unique_route["route_short_name"])
             gtfs_route_id = str(unique_route["route_id"])
-            master_name = f"Route {unique_route['route_short_name']} {unique_route['route_long_name']}".strip()
+            master_name = self._route_name(
+                unique_route["route_short_name"],
+                unique_route["route_long_name"],
+                unique_route.get("route_desc"),
+            )
             osm_route_type = self._get_osm_route_type(unique_route.get("route_type", 3))
 
             # Existing relations in OSM (fetched above)
@@ -455,7 +499,11 @@ class OSMRelationBuilder:
             
             # Identify all variants that belong to this master (same ref)
             master_variants = [r for r in self.relations if r.tags.get("type") == "route" and r.tags.get("ref") == route_ref]
-            
+            # members of the master: fullest variant first, outbound then inbound
+            master_variants.sort(
+                key=lambda r: self._variant_order.get(id(r), (1, 2, ""))
+            )
+
             # Pair variants with existing relations all at once (best pair first),
             # so two variants never claim the same relation and opposite
             # directions are never paired.
@@ -554,12 +602,15 @@ class OSMRelationBuilder:
 
         # Perform massive join lazily and only for target routes
         # This is the heavy lifting
+        aggregations = [pl.col("stop_id").alias("stops")]
+        if "direction_id" in trips_lf.collect_schema().names():
+            aggregations.append(pl.col("direction_id").first())
         route_trip_stops = (
             trips_lf.join(stop_times_lf, on="trip_id")
             .filter(pl.col("route_id").is_in(routes_to_process["route_id"].to_list()))
             .sort(["route_id", "trip_id", "stop_sequence"])
             .group_by(["route_id", "trip_id", "shape_id"], maintain_order=True)
-            .agg([pl.col("stop_id").alias("stops")])
+            .agg(aggregations)
             .collect()
         )
 
@@ -588,6 +639,7 @@ class OSMRelationBuilder:
                     route_id=route_ref,
                     shape_id=row["shape_id"],
                     stops=row["stops"],
+                    direction_id=self._as_direction(row.get("direction_id")),
                 )
                 for row in route_trips_data.iter_rows(named=True)
             ]
@@ -638,7 +690,12 @@ class OSMRelationBuilder:
                     "ref": route_info.get("route_short_name", ""),
                     "from": format_name(from_name),
                     "to": format_name(to_name),
-                    "name": f"Route {route_info.get('route_short_name', '')} {format_name(route_info.get('route_long_name', ''))} {direction}".strip(),
+                    "name": self._route_name(
+                        route_info.get("route_short_name"),
+                        route_info.get("route_long_name"),
+                        route_info.get("route_desc"),
+                        direction,
+                    ),
                     "gtfs:shape_id": str(trip_sequence.shape_id),
                     "gtfs:route_id": str(route_info.get("route_id", "")),
                 }
@@ -691,6 +748,13 @@ class OSMRelationBuilder:
                     id=-1 * random.randint(1, string_to_unique_int(route_ref)),
                     tags=route_tags,
                     members=[],
+                )
+                # Order of the variants in the route_master: the fullest pattern
+                # first, outbound before inbound, so the pairs alternate
+                self._variant_order[id(relation)] = (
+                    -len(trip_sequence.stops),
+                    self._direction_rank(trip_sequence.direction_id),
+                    str(trip_sequence.shape_id),
                 )
 
                 # Add platforms as members

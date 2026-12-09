@@ -144,11 +144,12 @@ The converter generates standard OSM XML files containing:
 2. Relations for routes with tags:
    - `type=route`
    - `route=*` (bus, tram, train, etc. based on GTFS route_type)
-   - `name=*` (from GTFS route_long_name)
-   - `ref=*` (from GTFS route_id)
+   - `name=*`: `<route_short_name> <route_long_name> (<route_desc>)`, with the feed's own text and no fixed prefix, e.g. `11 Santa Cruz - Terminal Alvorada (Parador)`. The parentheses are left out when the route has no description. Only used for new relations; an existing relation keeps its name
+   - `ref=*` (from GTFS route_short_name)
+   - `gtfs:route_id=*` and `gtfs:shape_id=*`
    - `public_transport:version=2`
 
-3. Route master relations for grouping variants of the same route
+3. Route master relations for grouping variants of the same route (same `ref`), named like the variants. A line often has several variants per direction (e.g. a night service that skips stops); each one is a relation of its own. They are listed in the master with the fullest variant first and outbound (`direction_id` 0) before inbound, so the directions alternate
 
 ## Importing to OSM
 
