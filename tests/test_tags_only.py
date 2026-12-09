@@ -88,7 +88,7 @@ class TestTagsOnlyBuilder:
             },
         )
         assert merged["name"] == "Hand-made name"
-        assert merged["from"] == "A"
+        assert merged["from"] == "Generated"  # tags-only refreshes from/to from the feed
         assert merged["colour"] == "#FF0000"
         assert merged["network"] == "Intersul"
         assert merged["operator"] == "Tijuca"  # agency name must not replace it
@@ -97,6 +97,13 @@ class TestTagsOnlyBuilder:
         assert merged["interval:conditional"] == "10 @ (Mo-Fr 06:00-20:00)"
         assert merged["interval"] == "30"  # nothing is ever removed
         assert set(existing) <= set(merged)
+
+    def test_from_and_to_are_kept_in_a_normal_run(self):
+        builder = OSMRelationBuilder()
+        merged = builder._merge_tags(
+            {"from": "A", "to": "B"}, {"from": "Generated", "to": "Generated"}
+        )
+        assert merged["from"] == "A" and merged["to"] == "B"
 
     def test_merge_keeps_hand_mapped_schedule_when_gtfs_computed_none(self):
         builder = OSMRelationBuilder(tags_only=True)

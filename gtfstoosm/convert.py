@@ -202,6 +202,8 @@ class OSMRelationBuilder:
             # operator is NOT overwritten: GTFS gives the agency, which is
             # usually the network, not the company that runs the line.
             always_overwrite = always_overwrite | {
+                "from",
+                "to",
                 "network",
                 "colour",
                 "opening_hours",
