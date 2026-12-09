@@ -7,12 +7,50 @@ This module provides a CLI for converting GTFS feeds to OSM relations.
 import argparse
 import logging
 import os
+import signal
 import sys
+import threading
+from collections.abc import Callable
+from typing import Any
 
 from gtfstoosm.convert import convert_gtfs_to_osm
 from gtfstoosm.errors import ExpectedError
+from gtfstoosm.gtfs import cleanup_temp_dirs
 from gtfstoosm.logs import setup_logging
-from gtfstoosm.utils import parse_tag_string
+from gtfstoosm.utils import Progress, parse_tag_string
+
+INTERRUPTED = 130  # the exit code a shell reports for Ctrl+C
+
+
+def _run_interruptibly(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """
+    Run `func` in a daemon thread while the main thread waits for it.
+
+    Ctrl+C is only handled by the main thread, and only when it runs Python code:
+    the heavy parts (polars in native code, a request waiting for Overpass) would
+    otherwise keep it from reacting until they finish, minutes later. Waiting here
+    in short slices keeps the main thread ready. An error in `func` is raised here.
+    """
+    outcome: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            outcome["value"] = func(*args, **kwargs)
+        except BaseException as error:  # handed to the main thread below
+            outcome["error"] = error
+
+    worker = threading.Thread(target=target, name="convert", daemon=True)
+    worker.start()
+    while worker.is_alive():
+        worker.join(0.2)
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome.get("value")
+
+
+def _exit_now(code: int) -> None:
+    """Leave without waiting for the worker thread or for requests in flight."""
+    os._exit(code)
 
 
 def parse_args(args: list[str] | None = None) -> argparse.Namespace:
@@ -265,10 +303,21 @@ def main(args: list[str] | None = None) -> int:
 
         logger.debug(f"CLI options: {options}")
 
-        convert_gtfs_to_osm(parsed_args.input_feed, parsed_args.output_file, **options)
+        _run_interruptibly(
+            convert_gtfs_to_osm, parsed_args.input_feed, parsed_args.output_file, **options
+        )
 
         logger.info("Conversion completed successfully")
         return 0
+
+    except KeyboardInterrupt:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # a second Ctrl+C must not interrupt the cleanup
+        Progress.close_all()
+        logger.warning("Interrupted (Ctrl+C), cleaning up and exiting")
+        cleanup_temp_dirs()
+        logging.shutdown()
+        _exit_now(INTERRUPTED)
+        return INTERRUPTED
 
     except ExpectedError as e:
         # Raised on purpose to stop the run: not a bug, so no traceback (unless -v)

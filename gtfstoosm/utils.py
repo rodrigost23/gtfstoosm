@@ -25,6 +25,14 @@ class Progress:
     breaking it. Off a terminal rich prints the final state once.
     """
 
+    _active: "set[Progress]" = set()
+
+    @classmethod
+    def close_all(cls) -> None:
+        """Stop every bar still showing, so the terminal is left usable."""
+        for bar in list(cls._active):
+            bar.close()
+
     def __init__(self, total: int, desc: str = "", enabled: bool = True):
         self.enabled = enabled and total > 0
         self._bar: RichProgress | None = None
@@ -41,12 +49,14 @@ class Progress:
         self._task = bar.add_task(desc, total=total)
         bar.start()
         self._bar = bar
+        Progress._active.add(self)
 
     def update(self, n: int = 1) -> None:
         if self._bar is not None:
             self._bar.advance(self._task, n)
 
     def close(self) -> None:
+        Progress._active.discard(self)
         if self._bar is not None:
             self._bar.stop()
             self._bar = None

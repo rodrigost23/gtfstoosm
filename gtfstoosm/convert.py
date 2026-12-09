@@ -393,23 +393,22 @@ class OSMRelationBuilder:
             lookup_progress = Progress(
                 len(route_rows), "Overpass", enabled=self.show_progress
             )
-            with ThreadPoolExecutor(max_workers=self.jobs) as pool:
+            # No `with`: leaving it would wait for every query in flight (up to a
+            # minute each, per mirror), which is what made Ctrl+C look dead
+            pool = ThreadPoolExecutor(max_workers=self.jobs)
+            try:
                 futures = {
                     pool.submit(_lookup, row): str(row["route_short_name"])
                     for row in route_rows
                 }
                 for future in as_completed(futures):
-                    try:
-                        prefetched[futures[future]] = future.result()
-                    except Exception:
-                        # Without the existing relations the run would create
-                        # duplicates of routes already in OSM: stop at the first failure
-                        for pending in futures:
-                            pending.cancel()
-                        lookup_progress.close()
-                        raise
+                    # Without the existing relations the run would create duplicates
+                    # of routes already in OSM: any failure stops it (and so does Ctrl+C)
+                    prefetched[futures[future]] = future.result()
                     lookup_progress.update()
-            lookup_progress.close()
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
+                lookup_progress.close()
 
         for unique_route in route_rows:
             route_ref = str(unique_route["route_short_name"])

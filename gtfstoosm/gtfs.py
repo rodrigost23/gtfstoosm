@@ -9,6 +9,7 @@ import logging
 import zipfile
 import tempfile
 import os
+import weakref
 from io import BytesIO
 from typing import Optional, Union
 
@@ -18,6 +19,19 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from gtfstoosm.errors import ExpectedError
 
 logger = logging.getLogger(__name__)
+
+# Folders the feeds were extracted to. They are normally removed when the feed is
+# garbage collected, which does not happen if the process has to leave at once.
+_temp_dirs: "weakref.WeakSet[tempfile.TemporaryDirectory]" = weakref.WeakSet()
+
+
+def cleanup_temp_dirs() -> None:
+    """Remove every extracted GTFS folder still on disk (used when interrupted)."""
+    for temp_dir in list(_temp_dirs):
+        try:
+            temp_dir.cleanup()
+        except Exception:
+            pass
 
 
 class GTFSValidationError(ExpectedError):
@@ -291,6 +305,7 @@ class GTFSFeed(BaseModel):
 
         # Create temporary directory for extraction
         self._temp_dir = tempfile.TemporaryDirectory(prefix="gtfstoosm_")
+        _temp_dirs.add(self._temp_dir)
         temp_path = self._temp_dir.name
         logger.debug(f"Extracting GTFS to {temp_path}")
 

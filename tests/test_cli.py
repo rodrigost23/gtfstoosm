@@ -526,3 +526,43 @@ class TestMain:
             "network": "City Bus",
             "network:wikidata": "Q123",
         }
+
+
+class TestInterruption:
+    def test_worker_result_and_error_reach_the_caller(self):
+        from gtfstoosm.cli import _run_interruptibly
+
+        assert _run_interruptibly(lambda a, b=0: a + b, 1, b=2) == 3
+        with pytest.raises(ValueError, match="boom"):
+            _run_interruptibly(lambda: (_ for _ in ()).throw(ValueError("boom")))
+
+    def test_ctrl_c_exits_with_130_and_cleans_up(self, tmp_path):
+        from unittest.mock import patch
+
+        from gtfstoosm import cli
+
+        feed = tmp_path / "feed.zip"
+        feed.write_bytes(b"")
+
+        with (
+            patch.object(cli, "_run_interruptibly", side_effect=KeyboardInterrupt),
+            patch.object(cli, "_exit_now") as exit_now,
+            patch.object(cli, "cleanup_temp_dirs") as cleanup,
+            patch.object(cli.Progress, "close_all") as close_all,
+            patch.object(cli.signal, "signal"),
+        ):
+            cli.main(["-i", str(feed), "-o", str(tmp_path / "out.osc")])
+        exit_now.assert_called_once_with(130)
+        cleanup.assert_called_once()
+        close_all.assert_called_once()
+
+    def test_temp_dirs_are_removed_on_cleanup(self):
+        import os
+        import tempfile
+
+        from gtfstoosm import gtfs
+
+        d = tempfile.TemporaryDirectory(prefix="gtfstoosm_test_")
+        gtfs._temp_dirs.add(d)
+        gtfs.cleanup_temp_dirs()
+        assert not os.path.exists(d.name)
