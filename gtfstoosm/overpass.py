@@ -31,7 +31,7 @@ USER_AGENT = "gtfstoosm/1.0 (https://github.com/whubsch/gtfstoosm)"
 
 # Passes over ENDPOINTS before giving up: the mirror that failed first may be
 # answering again by the time the last one has failed
-ROUNDS = 2
+ROUNDS = 4
 
 
 class OverpassError(ExpectedError):
