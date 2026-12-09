@@ -246,6 +246,30 @@ def test_the_wrong_tag_of_such_a_node_is_fixed_by_the_plan():
     assert changed == [node] and "public_transport" in "".join(items[0].actions)
 
 
+def test_a_name_matching_several_terminals_gives_them_all_together():
+    terminals = [
+        ts.Terminal("a", "Terminal Mato Alto", [_p("s1", "A1")]),
+        ts.Terminal("b", "Terminal Mato Alto - Norte", [_p("s2", "N1"), _p("s3", "N2")]),
+        ts.Terminal("c", "Terminal Mato Alto - Sul", [_p("s4", "S1")]),
+        ts.Terminal("d", "Terminal Alvorada", [_p("s5", "C1")]),
+    ]
+    both = ts.find_terminal(terminals, "mato alto")
+    assert [p.stop_id for p in both.platforms] == ["s1", "s2", "s3", "s4"]
+    assert both.stop_id == "a,b,c"
+    assert both.name == "Terminal Mato Alto + Terminal Mato Alto - Norte + Terminal Mato Alto - Sul"
+    # an exact stop_id still picks just one, and a unique name is unchanged
+    assert ts.find_terminal(terminals, "b").platforms == terminals[1].platforms
+    assert ts.find_terminal(terminals, "alvorada") is terminals[3]
+
+
+def test_no_terminal_found_lists_the_options(capsys):
+    import pytest
+
+    with pytest.raises(SystemExit) as exit_info:
+        ts.find_terminal([ts.Terminal("a", "Terminal Alvorada")], "xyz")
+    assert "matches no terminal" in str(exit_info.value) and "Terminal Alvorada" in str(exit_info.value)
+
+
 def test_find_terminal_ignores_accents_and_case():
     terminals = [ts.Terminal("t1", "Terminal Jardim Oceânico"), ts.Terminal("t2", "Terminal Alvorada")]
     assert ts.find_terminal(terminals, "oceanico").stop_id == "t1"

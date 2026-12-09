@@ -127,13 +127,23 @@ def read_terminals(feed: str) -> list[Terminal]:
 
 
 def find_terminal(terminals: list[Terminal], query: str) -> Terminal:
+    """
+    The terminal asked for. A name that matches several ("mato alto": Mato Alto,
+    Mato Alto - Norte, Mato Alto - Sul) gives all of them as one terminal, so they
+    are done in a single run and their platforms are paired together.
+    """
     exact = [t for t in terminals if t.stop_id == query]
     found = exact or [t for t in terminals if norm(query) in norm(t.name)]
-    if len(found) != 1:
-        listing = "\n".join(f"  {t.stop_id}  {t.name}" for t in (found or terminals))
-        what = "matches several terminals" if found else "matches no terminal"
-        sys.exit(f"'{query}' {what}:\n{listing}")
-    return found[0]
+    if not found:
+        listing = "\n".join(f"  {t.stop_id}  {t.name}" for t in terminals)
+        sys.exit(f"'{query}' matches no terminal:\n{listing}")
+    if len(found) == 1:
+        return found[0]
+    return Terminal(
+        ",".join(t.stop_id for t in found),
+        " + ".join(t.name for t in found),
+        [p for t in found for p in t.platforms],
+    )
 
 
 # ----------------------------------------------------------------- OSM ----
