@@ -36,6 +36,7 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
   - Overwritten from GTFS: `colour`, `network`, `opening_hours`, `interval` and the `gtfs:*` link tags. Only the keys GTFS actually computed are replaced
   - Filled only when missing: `operator` (GTFS gives the agency, which is usually the network, not the company running the line), `duration`
   - Never touched: `name`, `from`, `to`, `description`
+  - `gtfs:name`: when the relation keeps a `name` that differs from the one the feed gives (`<ref> <long name> (<description>)`), the feed's name is recorded in `gtfs:name` and kept current on later runs. It is not added when the names are the same, or when the relation has no `name`. Existing platforms get the same: an existing stop name is kept, and the feed's `stop_name` goes to `gtfs:name` when it differs
   - **No tag is ever deleted.** If GTFS does not compute an interval, a hand-mapped `interval` or `interval:conditional` stays as it is
   - `opening_hours` runs from the first departure to the last arrival of the variant, per group of days; for frequency-based trips it runs from the start to the end of the frequency windows. Sunday always carries `PH` (`Su,PH`, `Sa-Su,PH`)
   - `interval` is the dominant headway (the one that covers most service time), from `frequencies.txt` when the feed has it, otherwise from the gaps between departures at the first stop. `interval:conditional` is never generated, and an existing one is left untouched

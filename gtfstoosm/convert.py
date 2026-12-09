@@ -5,6 +5,7 @@ This module contains the main functionality for reading GTFS data and
 converting it to OSM relations that can be imported into OpenStreetMap.
 """
 
+import html
 import logging
 import math
 import os
@@ -219,6 +220,12 @@ class OSMRelationBuilder:
                 # Default behavior for other tags: update if missing
                 if k not in merged:
                     merged[k] = v
+
+        # The name in OSM is never overwritten; when it differs from the feed's, the
+        # feed's stays on record in gtfs:name (kept current, as the other gtfs:* tags)
+        gtfs_name = gtfs_tags.get("name")
+        if gtfs_name and merged.get("name") and merged["name"] != html.unescape(gtfs_name):
+            merged["gtfs:name"] = gtfs_name
 
         return merged
 
@@ -1396,9 +1403,16 @@ class OSMRelationBuilder:
             node.tags["highway"] = "platform" if isinstance(node, OSMWay) else "bus_stop"
             modified = True
 
+        gtfs_name = str(stop_row["name"])
         if "name" not in node.tags:
-            node.tags["name"] = str(stop_row["name"])
+            node.tags["name"] = gtfs_name
             modified = True
+        elif node.tags["name"] != gtfs_name:
+            # the name in OSM is kept; the feed's one stays on record in gtfs:name
+            escaped = html.escape(gtfs_name, quote=True)  # tag values go to the XML as they are
+            if node.tags.get("gtfs:name") not in (gtfs_name, escaped):
+                node.tags["gtfs:name"] = escaped
+                modified = True
 
         return modified
 

@@ -283,3 +283,32 @@ class TestDirectionAndContent:
         for s in FULL:
             old.add_member("way", s, "platform_entry_only")
         assert _assign([route], [old]) == {"s": 5}
+
+
+class TestGtfsNameOnRelations:
+    """An existing name is never overwritten; the feed's name goes to gtfs:name."""
+
+    @staticmethod
+    def _merge(existing, gtfs_name, tags_only=False):
+        return OSMRelationBuilder(tags_only=tags_only)._merge_tags(
+            existing, {"name": gtfs_name, "ref": "11"}
+        )
+
+    def test_a_different_name_is_kept_and_the_feed_name_recorded(self):
+        merged = self._merge({"name": "BRT 11: Santa Cruz → Alvorada"}, "11 Santa Cruz - Alvorada (Parador)")
+        assert merged["name"] == "BRT 11: Santa Cruz → Alvorada"
+        assert merged["gtfs:name"] == "11 Santa Cruz - Alvorada (Parador)"
+
+    def test_the_same_name_adds_nothing(self):
+        assert "gtfs:name" not in self._merge({"name": "11 A - B"}, "11 A - B")
+
+    def test_an_escaped_feed_name_that_is_the_same_text_adds_nothing(self):
+        assert "gtfs:name" not in self._merge({"name": "11 A & B"}, "11 A &amp; B")
+
+    def test_it_follows_the_feed_in_both_modes(self):
+        for tags_only in (False, True):
+            merged = self._merge({"name": "Mine", "gtfs:name": "Old"}, "New", tags_only)
+            assert merged["name"] == "Mine" and merged["gtfs:name"] == "New"
+
+    def test_without_an_existing_name_there_is_nothing_to_record(self):
+        assert "gtfs:name" not in self._merge({"ref": "11"}, "11 A - B")
