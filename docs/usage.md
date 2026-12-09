@@ -70,7 +70,7 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
 
 - `--stop-search-radius`: Radius in meters to search for existing OSM stops (default: 10.0)
   - Decrease for more precise matching in dense areas
-  - Any value above 10 meters will be ignored because it will take too long to search
+  - Accepted up to 100 meters; a larger value is refused with an error (the Overpass box and the number of candidates grow too much)
   - An existing stop can be a node or a way (`highway=bus_stop` / `public_transport=platform`).
     For a way, the distance is measured to its line (to the nearest point of it, and `0` inside
     a closed way), not to its centre, so a stop at the end of a long platform or at the corner

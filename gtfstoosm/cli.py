@@ -20,6 +20,9 @@ from gtfstoosm.logs import setup_logging
 from gtfstoosm.utils import Progress, parse_tag_string
 
 INTERRUPTED = 130  # the exit code a shell reports for Ctrl+C
+# Largest --stop-search-radius accepted, in metres: a bigger one makes the Overpass
+# box and the number of candidate platforms too large to match reliably
+MAX_STOP_SEARCH_RADIUS = 100.0
 
 
 def _run_interruptibly(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -282,9 +285,12 @@ def main(args: list[str] | None = None) -> int:
             logger.error("Stop search radius must be a positive number")
             return 1
 
-        if parsed_args.stop_search_radius > 100:
-            logger.warning("Stop search radius is too large, reverting to 100 meters")
-            parsed_args.stop_search_radius = 100
+        if parsed_args.stop_search_radius > MAX_STOP_SEARCH_RADIUS:
+            logger.error(
+                f"Stop search radius above {MAX_STOP_SEARCH_RADIUS:g} meters is not allowed "
+                f"(got {parsed_args.stop_search_radius:g})"
+            )
+            return 1
 
         # Validate output directory
         output_dir = os.path.dirname(parsed_args.output_file)

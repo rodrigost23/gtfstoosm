@@ -316,30 +316,37 @@ class TestMain:
         mock_convert.assert_not_called()
 
     @patch("gtfstoosm.cli.convert_gtfs_to_osm")
-    def test_main_large_search_radius_warning(self, mock_convert, tmp_path, caplog):
-        """Test warning and clamping of large stop search radius."""
+    def test_main_refuses_a_radius_above_the_maximum(self, mock_convert, tmp_path, caplog):
+        from gtfstoosm.cli import MAX_STOP_SEARCH_RADIUS
+
+        input_file = tmp_path / "input.zip"
+        input_file.touch()
+        output_file = tmp_path / "output.osm"
+        too_big = MAX_STOP_SEARCH_RADIUS + 50
+
+        args = ["--input", str(input_file), "--output", str(output_file),
+                "--stop-search-radius", str(too_big)]
+
+        with caplog.at_level(logging.ERROR):
+            exit_code = main(args)
+
+        assert exit_code == 1
+        assert f"above {MAX_STOP_SEARCH_RADIUS:g} meters is not allowed (got {too_big:g})" in caplog.text
+        mock_convert.assert_not_called()
+
+    @patch("gtfstoosm.cli.convert_gtfs_to_osm")
+    def test_main_accepts_the_maximum_and_passes_it_on(self, mock_convert, tmp_path):
+        from gtfstoosm.cli import MAX_STOP_SEARCH_RADIUS
+
         input_file = tmp_path / "input.zip"
         input_file.touch()
         output_file = tmp_path / "output.osm"
 
-        args = [
-            "--input",
-            str(input_file),
-            "--output",
-            str(output_file),
-            "--stop-search-radius",
-            "50",
-        ]
+        args = ["--input", str(input_file), "--output", str(output_file),
+                "--stop-search-radius", str(MAX_STOP_SEARCH_RADIUS)]
 
-        with caplog.at_level(logging.WARNING):
-            exit_code = main(args)
-
-        assert exit_code == 0
-        assert "Stop search radius is too large, reverting to 10 meters" in caplog.text
-
-        # Verify the radius was clamped to 10
-        call_kwargs = mock_convert.call_args[1]
-        assert call_kwargs["stop_search_radius"] == 10
+        assert main(args) == 0
+        assert mock_convert.call_args[1]["stop_search_radius"] == MAX_STOP_SEARCH_RADIUS
 
     @patch("gtfstoosm.cli.convert_gtfs_to_osm")
     def test_main_creates_output_directory(self, mock_convert, tmp_path, caplog):
