@@ -231,3 +231,35 @@ class TestProgress:
         args = parse_args(["-i", "a.zip", "-o", "b.osc", "-j", "2", "--no-progress"])
         assert args.jobs == 2
         assert args.no_progress is True
+
+
+class TestOverwriteFlag:
+    """--overwrite: GTFS tags replace the OSM ones, in a normal run too."""
+
+    def test_default_run_keeps_names_and_from_to(self):
+        merged = OSMRelationBuilder()._merge_tags(
+            {"name": "Mine", "from": "A", "to": "B"},
+            {"name": "Feed", "from": "X", "to": "Y", "ref": "11"},
+        )
+        assert merged["name"] == "Mine" and merged["from"] == "A" and merged["to"] == "B"
+
+    def test_overwrite_replaces_what_gtfs_gives_and_keeps_the_rest(self):
+        merged = OSMRelationBuilder(overwrite=True)._merge_tags(
+            {"name": "Mine", "from": "A", "to": "B", "description": "keep", "interval": "30"},
+            {"name": "Feed", "from": "X", "to": "Y", "opening_hours": "Mo-Su 05:00-23:00"},
+        )
+        assert merged["name"] == "Feed" and merged["from"] == "X" and merged["to"] == "Y"
+        assert merged["opening_hours"] == "Mo-Su 05:00-23:00"
+        assert merged["description"] == "keep" and merged["interval"] == "30"  # never deleted
+
+    def test_overwrite_also_replaces_operator(self):
+        merged = OSMRelationBuilder(overwrite=True)._merge_tags(
+            {"operator": "Company"}, {"operator": "Agency"}
+        )
+        assert merged["operator"] == "Agency"
+
+    def test_overwrite_is_off_by_default_and_the_cli_passes_it(self):
+        from gtfstoosm.cli import parse_args
+
+        assert parse_args(["-i", "f.zip", "-o", "o.osc"]).overwrite is False
+        assert parse_args(["-i", "f.zip", "-o", "o.osc", "--overwrite"]).overwrite is True

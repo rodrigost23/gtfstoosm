@@ -182,6 +182,18 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--overwrite",
+        dest="overwrite",
+        action="store_true",
+        default=False,
+        help=(
+            "Overwrite every tag GTFS gives on existing relations and platforms, names "
+            "included (from, to, name, opening_hours, interval...). Tags GTFS does not "
+            "give are kept. Without it, names and from/to are never changed"
+        ),
+    )
+
+    parser.add_argument(
         "--split",
         dest="split",
         type=int,
@@ -294,6 +306,7 @@ def main(args: list[str] | None = None) -> int:
             else None,
             "merge_strategy": parsed_args.merge_strategy,
             "tags_only": parsed_args.tags_only,
+            "overwrite": parsed_args.overwrite,
             "split": parsed_args.split,
             "jobs": parsed_args.jobs,
             "show_progress": not parsed_args.no_progress,

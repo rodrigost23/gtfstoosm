@@ -83,6 +83,7 @@ class OSMRelationBuilder:
         relation_tags: dict[str, str] | None = None,
         merge_strategy: str = "conflict",
         tags_only: bool = False,
+        overwrite: bool = False,
         jobs: int = 2,
         show_progress: bool = False,
         split: int | None = None,
@@ -116,6 +117,8 @@ class OSMRelationBuilder:
         self.relation_tags: dict[str, str] | None = relation_tags
         self.merge_strategy: str = merge_strategy
         self.tags_only: bool = tags_only
+        # --overwrite: every tag GTFS gives replaces the one in OSM (names included)
+        self.overwrite: bool = overwrite
         self.jobs: int = max(1, jobs)
         self.show_progress: bool = show_progress
         self.split: int | None = split
@@ -164,6 +167,12 @@ class OSMRelationBuilder:
         Merge GTFS tags into existing OSM tags using a 'Faithful Editor' strategy.
         """
         merged = existing_tags.copy()
+
+        if self.overwrite:
+            # Everything GTFS gives replaces what is in OSM. Tags GTFS does not give
+            # are kept: no tag is ever deleted
+            merged.update(gtfs_tags)
+            return merged
 
         # Tags that we ALWAYS overwrite (linkage/metadata)
         always_overwrite = {
@@ -1406,7 +1415,10 @@ class OSMRelationBuilder:
             modified = True
 
         gtfs_name = str(stop_row["name"])
-        if "name" not in node.tags:
+        if self.overwrite and node.tags.get("name") != gtfs_name:
+            node.tags["name"] = gtfs_name
+            modified = True
+        elif "name" not in node.tags:
             node.tags["name"] = gtfs_name
             modified = True
         elif node.tags["name"] != gtfs_name:
@@ -2068,6 +2080,7 @@ def convert_gtfs_to_osm(
             relation_tags=options.get("relation_tags"),
             merge_strategy=options.get("merge_strategy", "conflict"),
             tags_only=options.get("tags_only", False),
+            overwrite=options.get("overwrite", False),
             jobs=options.get("jobs", 2),
             show_progress=options.get("show_progress", False),
             split=options.get("split"),

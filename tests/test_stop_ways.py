@@ -356,3 +356,16 @@ class TestMatchByRef:
         })
         out = OSMRelationBuilder()._get_stop_locations(["s1"], stops)
         assert out["platform_code"].to_list() == ["A9"]
+
+
+class TestOverwriteStopName:
+    def test_with_overwrite_the_stop_name_is_replaced(self):
+        el = _node(1, A[0], A[1], {"highway": "bus_stop", "name": "Ponto do Seu Zé"})
+        _, found, _ = _run([el], _stops(("s1", A[0], A[1], "Rua A")), radius=10.0,
+                           builder=OSMRelationBuilder(overwrite=True))
+        assert found[0].tags["name"] == "Rua A"
+
+    def test_without_overwrite_the_stop_name_is_kept(self):
+        el = _node(1, A[0], A[1], {"highway": "bus_stop", "name": "Ponto do Seu Zé"})
+        _, found, _ = _run([el], _stops(("s1", A[0], A[1], "Rua A")), radius=10.0)
+        assert found[0].tags["name"] == "Ponto do Seu Zé"

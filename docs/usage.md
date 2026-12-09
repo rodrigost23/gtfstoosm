@@ -27,6 +27,8 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
 - `--exclude-routes`: Exclude routes from the output (default: False)
 - `--add-missing-stops`: Add stops that are missing from the OSM database to the output (default: False)
   - Note: Cannot be used with `--exclude-stops`
+- `--overwrite`: Replace every tag the feed gives on existing relations and platforms, names included (`name`, `from`, `to`, `opening_hours`, `interval`...). Tags the feed does not give are kept, and nothing is deleted. Without it, names and `from`/`to` are never changed. Works in a normal run, unlike `--tags-only`
+  - `--merge-strategy overwrite` is a different thing: it only sets the `version` attribute of the output (conflict or not), it does not change any tag
 
 #### Tags-only mode
 
