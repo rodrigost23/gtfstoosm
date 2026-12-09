@@ -76,6 +76,7 @@ class OSMRelationBuilder:
         agency_id: str | None = None,
         search_radius: float = 10.0,
         route_direction: bool = False,
+        route_id_pattern: str | None = None,
         route_ref_pattern: str | None = None,
         relation_tags: dict[str, str] | None = None,
         merge_strategy: str = "conflict",
@@ -105,6 +106,7 @@ class OSMRelationBuilder:
         self._route_extent: dict[str, tuple[float, float, float, float]] = {}
         self.search_radius: float = search_radius
         self.route_direction: bool = route_direction
+        self.route_id_pattern: str | None = route_id_pattern
         self.route_ref_pattern: str | None = route_ref_pattern
         self.relation_tags: dict[str, str] | None = relation_tags
         self.merge_strategy: str = merge_strategy
@@ -215,6 +217,23 @@ class OSMRelationBuilder:
                     merged[k] = v
 
         return merged
+
+    def _filter_routes(self, routes_lf: pl.LazyFrame) -> pl.LazyFrame:
+        """
+        Apply --route-id-pattern (GTFS route_id) and --route-ref-pattern (ref, i.e.
+        route_short_name). With both, a route has to match both.
+        """
+        if self.route_id_pattern is not None:
+            routes_lf = routes_lf.filter(
+                pl.col("route_id").cast(pl.Utf8).str.contains(self.route_id_pattern)
+            )
+        if self.route_ref_pattern is not None:
+            routes_lf = routes_lf.filter(
+                pl.col("route_short_name")
+                .cast(pl.Utf8)
+                .str.contains(self.route_ref_pattern)
+            )
+        return routes_lf
 
     def build_route_masters(self, gtfs_data: dict[str, pl.DataFrame | pl.LazyFrame]) -> None:
         """
@@ -470,11 +489,7 @@ class OSMRelationBuilder:
         if self.route_types:
             routes_lf = routes_lf.filter(pl.col("route_type").is_in(self.route_types))
 
-        # Filter routes by regex pattern if specified
-        if self.route_ref_pattern is not None:
-            routes_lf = routes_lf.filter(
-                pl.col("route_id").cast(pl.Utf8).str.contains(self.route_ref_pattern)
-            )
+        routes_lf = self._filter_routes(routes_lf)
 
         # Collect routes to process
         routes_to_process = routes_lf.collect()
@@ -1773,7 +1788,8 @@ def convert_gtfs_to_osm(
             - add_missing_stops: Whether to add stops missing from the database to the output (default: False)
             - stop_search_radius: Radius in meters to search for stops (default: 10)
             - add_route_direction: Whether to add route direction to the output (default: False)
-            - route_ref_pattern: Regex pattern to filter routes by (default: None)
+            - route_id_pattern: Regex pattern to filter routes by GTFS route_id (default: None)
+            - route_ref_pattern: Regex pattern to filter routes by ref, i.e. route_short_name (default: None)
             - relation_tags: Dict of tags to add to the route and route_master relations (default: None)
 
     Returns:
@@ -1798,6 +1814,7 @@ def convert_gtfs_to_osm(
             # agency_id=options.get("agency_id"),
             search_radius=options.get("stop_search_radius", 10.0),
             route_direction=options.get("route_direction", False),
+            route_id_pattern=options.get("route_id_pattern"),
             route_ref_pattern=options.get("route_ref_pattern"),
             relation_tags=options.get("relation_tags"),
             merge_strategy=options.get("merge_strategy", "conflict"),

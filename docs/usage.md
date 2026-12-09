@@ -54,10 +54,14 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
 
 #### Route Filtering
 
-- `--route-ref-pattern`: Regex pattern to filter routes by their `route_id`. This allows you to process only specific routes that match the pattern. Note that most GTFS feeds use the route reference code as the `route_id`, but some use a random integer.
+- `--route-ref-pattern`: Regex pattern to filter routes by their **ref**, i.e. the GTFS `route_short_name` (the number or code shown on the vehicle, and the `ref` tag in OSM)
+  - Example: `"^11$"` - Only line 11 (not 110)
+  - Example: `"^1[0-5]$"` - Lines 10 to 15
+  - Example: `"^(10|20|30)$"` - Only lines 10, 20, or 30
+- `--route-id-pattern`: Regex pattern to filter routes by their GTFS `route_id`. Many feeds use opaque ids (e.g. `20000111110` for line 11), so prefer `--route-ref-pattern` unless you need a specific id. This option was called `--route-ref-pattern` before; the name now refers to the ref
   - Example: `"^[0-9]+$"` - Only numeric route IDs
-  - Example: `"^C"` - Only routes starting with 'C'
-  - Example: `"^(10|20|30)$"` - Only routes 10, 20, or 30
+  - Example: `"^20000111110$"` - One exact route id
+- Both can be used together: a route has to match both
 
 #### Stop Matching
 
@@ -123,7 +127,7 @@ convert_gtfs_to_osm(
     add_missing_stops=True,
     stop_search_radius=5.0,
     add_route_direction=True,
-    route_ref_pattern='^[0-9]+$'
+    route_ref_pattern='^[0-9]+$'  # by route_short_name; route_id_pattern filters by route_id
 )
 ```
 

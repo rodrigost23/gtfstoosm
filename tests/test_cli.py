@@ -64,6 +64,7 @@ class TestParseArgs:
         assert args.add_missing_stops is False
         assert args.stop_search_radius == 10.0
         assert args.add_route_direction is False
+        assert args.route_id_pattern is None
         assert args.route_ref_pattern is None
         assert args.relation_tags is None
         assert args.verbose is False
@@ -126,8 +127,23 @@ class TestParseArgs:
         )
         assert args.add_route_direction is True
 
+    def test_parse_args_route_id_pattern(self):
+        """Test route-id-pattern argument (filters by GTFS route_id)."""
+        args = parse_args(
+            [
+                "--input",
+                "input.zip",
+                "--output",
+                "output.osm",
+                "--route-id-pattern",
+                "^[0-9]+$",
+            ]
+        )
+        assert args.route_id_pattern == "^[0-9]+$"
+        assert args.route_ref_pattern is None
+
     def test_parse_args_route_ref_pattern(self):
-        """Test route-ref-pattern argument."""
+        """Test route-ref-pattern argument (filters by route_short_name)."""
         args = parse_args(
             [
                 "--input",
@@ -135,10 +151,11 @@ class TestParseArgs:
                 "--output",
                 "output.osm",
                 "--route-ref-pattern",
-                "^[0-9]+$",
+                "^11$",
             ]
         )
-        assert args.route_ref_pattern == "^[0-9]+$"
+        assert args.route_ref_pattern == "^11$"
+        assert args.route_id_pattern is None
 
     def test_parse_args_relation_tags(self):
         """Test relation-tags argument."""
@@ -178,7 +195,7 @@ class TestParseArgs:
                 "--add-route-direction",
                 "--stop-search-radius",
                 "20.0",
-                "--route-ref-pattern",
+                "--route-id-pattern",
                 "^C",
                 "--relation-tags",
                 "operator=Test",
@@ -190,7 +207,7 @@ class TestParseArgs:
         assert args.exclude_stops is True
         assert args.add_route_direction is True
         assert args.stop_search_radius == 20.0
-        assert args.route_ref_pattern == "^C"
+        assert args.route_id_pattern == "^C"
         assert args.relation_tags == "operator=Test"
         assert args.verbose is True
 
@@ -357,8 +374,10 @@ class TestMain:
             "--add-route-direction",
             "--stop-search-radius",
             "8.5",
-            "--route-ref-pattern",
+            "--route-id-pattern",
             "^[0-9]+$",
+            "--route-ref-pattern",
+            "^1[0-5]$",
             "--relation-tags",
             "operator=Test;network=TestNet",
         ]
@@ -374,7 +393,8 @@ class TestMain:
         assert call_kwargs["add_missing_stops"] is False
         assert call_kwargs["add_route_direction"] is True
         assert call_kwargs["stop_search_radius"] == 8.5
-        assert call_kwargs["route_ref_pattern"] == "^[0-9]+$"
+        assert call_kwargs["route_id_pattern"] == "^[0-9]+$"
+        assert call_kwargs["route_ref_pattern"] == "^1[0-5]$"
         assert call_kwargs["relation_tags"] == {
             "operator": "Test",
             "network": "TestNet",

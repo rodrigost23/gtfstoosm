@@ -164,7 +164,7 @@ class TestBuildMastersQueryCount:
         assert post.call_count == 1
 
     def test_few_routes_never_trigger_the_whole_feed_bulk_query(self):
-        # A single route (e.g. --route-ref-pattern for line 608) must not download
+        # A single route (e.g. --route-ref-pattern '^608$' for line 608) must not download
         # every relation in the feed's bbox
         refs = ["608"]
         builder = self._builder(refs)

@@ -125,10 +125,19 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--route-id-pattern",
+        dest="route_id_pattern",
+        type=str,
+        help="Regex pattern to filter routes by their GTFS route_id (e.g., '^[0-9]+$' for numeric ids only)",
+    )
+
+    parser.add_argument(
         "--route-ref-pattern",
         dest="route_ref_pattern",
         type=str,
-        help="Regex pattern to filter routes by route_id (e.g., '^[0-9]+$' for numeric routes only)",
+        help="Regex pattern to filter routes by their ref, i.e. the GTFS route_short_name "
+        "(e.g., '^11$' for line 11, '^1[0-5]$' for lines 10 to 15). "
+        "Combined with --route-id-pattern, a route must match both",
     )
 
     parser.add_argument(
@@ -252,6 +261,7 @@ def main(args: list[str] | None = None) -> int:
             "add_missing_stops": parsed_args.add_missing_stops,
             "stop_search_radius": parsed_args.stop_search_radius,
             "add_route_direction": parsed_args.add_route_direction,
+            "route_id_pattern": parsed_args.route_id_pattern,
             "route_ref_pattern": parsed_args.route_ref_pattern,
             "relation_tags": parse_tag_string(parsed_args.relation_tags)
             if parsed_args.relation_tags

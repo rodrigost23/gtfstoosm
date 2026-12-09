@@ -74,6 +74,7 @@ class TestOSMRelationBuilderInitialization:
         assert builder.agency_id is None
         assert builder.search_radius == 10.0
         assert builder.route_direction is False
+        assert builder.route_id_pattern is None
         assert builder.route_ref_pattern is None
         assert builder.relation_tags is None
         assert builder.relations == []
@@ -90,7 +91,8 @@ class TestOSMRelationBuilderInitialization:
             agency_id="TEST_AGENCY",
             search_radius=20.0,
             route_direction=True,
-            route_ref_pattern=r"^R\d+",
+            route_id_pattern=r"^R\d+",
+            route_ref_pattern=r"^\d+$",
             relation_tags={"network": "Test Network", "operator": "Test Operator"},
         )
 
@@ -101,7 +103,8 @@ class TestOSMRelationBuilderInitialization:
         assert builder.agency_id == "TEST_AGENCY"
         assert builder.search_radius == 20.0
         assert builder.route_direction is True
-        assert builder.route_ref_pattern == r"^R\d+"
+        assert builder.route_id_pattern == r"^R\d+"
+        assert builder.route_ref_pattern == r"^\d+$"
         assert builder.relation_tags == {
             "network": "Test Network",
             "operator": "Test Operator",
@@ -404,7 +407,7 @@ class TestBuildRelations:
     @pytest.mark.slow
     def test_build_relations_filters_by_pattern(self, loaded_gtfs_data):
         """Test building relations filtered by route pattern."""
-        builder = OSMRelationBuilder(route_ref_pattern="R1")
+        builder = OSMRelationBuilder(route_id_pattern="R1")
         builder.build_relations(loaded_gtfs_data)
 
         # Should only have routes matching pattern (R1 is route_id, not route_short_name)
@@ -465,6 +468,47 @@ class TestBuildRelations:
             color = relation.tags["colour"]
             assert color.startswith("#")
             assert len(color) == 7  # #RRGGBB
+
+
+class TestRouteFilters:
+    """--route-id-pattern filters by route_id, --route-ref-pattern by route_short_name."""
+
+    # an "11" and a "110" of different ids, to tell a ref from a substring of it
+    ROUTES = pl.DataFrame(
+        {
+            "route_id": ["20000111110", "20000101130", "20000110010"],
+            "route_short_name": ["11", "10", "110"],
+        }
+    )
+
+    def _ids(self, **kwargs):
+        builder = OSMRelationBuilder(**kwargs)
+        return builder._filter_routes(self.ROUTES.lazy()).collect()["route_id"].to_list()
+
+    def test_no_filter_keeps_every_route(self):
+        assert len(self._ids()) == 3
+
+    def test_route_id_pattern_matches_the_gtfs_route_id(self):
+        assert self._ids(route_id_pattern="^20000111110$") == ["20000111110"]
+
+    def test_route_id_pattern_does_not_look_at_the_short_name(self):
+        assert self._ids(route_id_pattern="^11$") == []
+
+    def test_route_ref_pattern_matches_the_short_name(self):
+        assert self._ids(route_ref_pattern="^11$") == ["20000111110"]
+
+    def test_route_ref_pattern_accepts_a_regex_over_several_lines(self):
+        assert self._ids(route_ref_pattern="^1[01]$") == ["20000111110", "20000101130"]
+
+    def test_route_ref_pattern_does_not_look_at_the_route_id(self):
+        assert self._ids(route_ref_pattern="^20000111110$") == []
+
+    def test_both_patterns_must_match(self):
+        assert self._ids(route_id_pattern="^2000011", route_ref_pattern="11") == [
+            "20000111110",
+            "20000110010",
+        ]
+        assert self._ids(route_id_pattern="^20000101", route_ref_pattern="^11$") == []
 
 
 class TestBuildRouteMasters:
@@ -682,14 +726,14 @@ class TestConvertGTFSToOSM:
         assert result is True
 
     @pytest.mark.slow
-    def test_convert_gtfs_to_osm_with_route_ref_pattern(
+    def test_convert_gtfs_to_osm_with_route_id_pattern(
         self, minimal_gtfs_zip, tmp_path
     ):
-        """Test conversion with route_ref_pattern option."""
+        """Test conversion with route_id_pattern option."""
         output_file = tmp_path / "output.osm"
 
         result = convert_gtfs_to_osm(
-            str(minimal_gtfs_zip), str(output_file), route_ref_pattern="R1"
+            str(minimal_gtfs_zip), str(output_file), route_id_pattern="R1"
         )
 
         assert result is True
@@ -752,7 +796,7 @@ class TestConvertGTFSToOSM:
             add_missing_stops=True,
             stop_search_radius=15.0,
             route_direction=True,
-            route_ref_pattern="R.*",
+            route_id_pattern="R.*",
             relation_tags={"network": "Test", "operator": "Test Operator"},
         )
 
