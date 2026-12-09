@@ -249,3 +249,42 @@ def test_find_terminal_ignores_accents_and_case():
     terminals = [ts.Terminal("t1", "Terminal Jardim Oceânico"), ts.Terminal("t2", "Terminal Alvorada")]
     assert ts.find_terminal(terminals, "oceanico").stop_id == "t1"
     assert ts.find_terminal(terminals, "t2").name == "Terminal Alvorada"
+
+
+def _line(way_id=9, **tags):
+    line = OSMWay(id=way_id, version=1, nodes=[1, 2], geometry=[(LAT, LON), (LAT, LON - 0.00004)],
+                  tags={"public_transport": "platform", "ref": "C", **tags})
+    line.original_tags = dict(line.tags)
+    return line
+
+
+def test_a_stamped_platform_line_loses_the_id_when_a_node_is_created():
+    line = _line(**{"gtfs:stop_id": "s1", "gtfs:stop_code": "TALC09"})
+    items, new, changed = _run([_p("s1", "C9")], [line])
+    assert items[0].how == "new" and len(new) == 1  # the line is not taken for the stop
+    assert "gtfs:stop_id" not in line.tags and "gtfs:stop_code" not in line.tags
+    assert line.tags["ref"] == "C" and line in changed  # the rest stays, and it is written
+    assert any("way/9" in a for a in items[0].actions)
+
+
+def test_a_stamped_line_loses_the_id_when_an_existing_node_is_edited():
+    line = _line(**{"gtfs:stop_id": "s1"})
+    node = _n(1, 1.0, highway="bus_stop", ref="C9")
+    items, new, changed = _run([_p("s1", "C9")], [line, node])
+    assert items[0].element is node and not new
+    assert "gtfs:stop_id" not in line.tags and line in changed
+    assert node.tags["gtfs:stop_id"] == "s1"
+
+
+def test_a_way_that_is_the_stops_own_element_keeps_its_id():
+    way = OSMWay(id=7, version=1, nodes=[1, 2], geometry=[(LAT, LON), (LAT, LON - 0.00004)],
+                 tags={"public_transport": "platform", "gtfs:stop_id": "s1"})  # no ref: not a line
+    way.original_tags = dict(way.tags)
+    items, new, _ = _run([_p("s1", "C9")], [way])
+    assert items[0].element is way and way.tags["gtfs:stop_id"] == "s1" and not new
+
+
+def test_other_stops_ids_on_a_way_are_left_alone():
+    line = _line(**{"gtfs:stop_id": "other"})
+    _run([_p("s1", "C9")], [line])
+    assert line.tags["gtfs:stop_id"] == "other"

@@ -284,23 +284,18 @@ def plan(
     for i, p in enumerate(platforms):
         for j, c in enumerate(candidates):
             d = distance(c, p.lat, p.lon)
-            if c.tags.get("gtfs:stop_id") == p.stop_id:
+            other_ref = c.tags.get("ref", "").strip()
+            # platforms are side by side: one with a different ref is another platform,
+            # not this one mapped badly. For a way it means the whole platform line "C",
+            # shared by many stops, never one of them (even if an earlier run stamped
+            # a gtfs:stop_id on it: that id is taken off it below)
+            conflict = bool(other_ref and p.refs and other_ref.casefold() not in p.refs)
+            is_way = isinstance(c, OSMWay)
+            if c.tags.get("gtfs:stop_id") == p.stop_id and not (conflict and is_way):
                 how = 0
-            elif d <= ref_radius and c.tags.get("ref", "").strip().casefold() in p.refs:
+            elif d <= ref_radius and other_ref.casefold() in p.refs:
                 how = 1
-            elif d <= radius:
-                # platforms are side by side: one that has a different ref is another
-                # platform, not this one mapped badly
-                other_ref = c.tags.get("ref", "").strip()
-                # (--loose lifts this for nodes only: a way with another ref is the whole
-                # platform line "C", shared by many stops, never one of them)
-                if (
-                    other_ref
-                    and p.refs
-                    and other_ref.casefold() not in p.refs
-                    and (not loose or isinstance(c, OSMWay))
-                ):
-                    continue
+            elif d <= radius and not (conflict and (is_way or not loose)):  # --loose: nodes only
                 how = 2
             else:
                 continue
@@ -382,6 +377,24 @@ def plan(
         if tag_changes and el not in changed:
             changed.append(el)
         items.append(item)
+
+    # A stop served by a node (created or edited) cannot also be on a way: a way that
+    # still carries that gtfs:stop_id (the whole platform line, stamped by mistake by
+    # an earlier run) loses it. A way that is itself the stop's element keeps it.
+    for item in items:
+        if not isinstance(item.element, OSMNode):
+            continue
+        for way in candidates:
+            if (
+                isinstance(way, OSMWay)
+                and way.tags.get("gtfs:stop_id") == item.platform.stop_id
+            ):
+                removed = {k: way.tags.pop(k) for k in GTFS_KEYS if k in way.tags}
+                item.actions.append(
+                    f"removed {', '.join(removed)} from way/{way.id} (the stop is a node)"
+                )
+                if way not in changed:
+                    changed.append(way)
     return items, new_nodes, changed
 
 
