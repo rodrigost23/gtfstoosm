@@ -235,6 +235,47 @@ class OSMRelationBuilder:
             )
         return routes_lf
 
+    # Up to this many selected routes are listed one per line
+    SELECTION_LIST_MAX = 15
+
+    def _active_filters(self) -> list[str]:
+        filters = []
+        if self.route_ref_pattern is not None:
+            filters.append(f"ref ~ '{self.route_ref_pattern}'")
+        if self.route_id_pattern is not None:
+            filters.append(f"route_id ~ '{self.route_id_pattern}'")
+        if self.route_types:
+            filters.append(f"route_type in {sorted(self.route_types)}")
+        return filters
+
+    def _selection_summary(self, routes: pl.DataFrame, total: int) -> list[str]:
+        """Lines telling how many routes were selected and, if few, which."""
+        filters = self._active_filters()
+        applied = f" (filters: {', '.join(filters)})" if filters else ""
+        if routes.is_empty():
+            lines = [f"No route selected out of {total}{applied}"]
+            if self.route_ref_pattern is not None or self.route_id_pattern is not None:
+                lines.append(
+                    "  --route-ref-pattern matches the ref (route_short_name, e.g. '^11$'); "
+                    "--route-id-pattern matches the GTFS route_id"
+                )
+            return lines
+
+        lines = [f"Selected {routes.height} of {total} routes{applied}"]
+        if routes.height <= self.SELECTION_LIST_MAX:
+            rows = sorted(
+                routes.iter_rows(named=True),
+                key=lambda r: str(r.get("route_short_name") or ""),
+            )
+            ref_width = max(len(str(r.get("route_short_name") or "-")) for r in rows)
+            for r in rows:
+                ref = str(r.get("route_short_name") or "-")
+                name = str(r.get("route_long_name") or "").strip()
+                desc = str(r.get("route_desc") or "").strip()
+                label = f"{name} ({desc})" if name and desc else name or desc
+                lines.append(f"  {ref:<{ref_width}}  {label}  [route_id {r['route_id']}]")
+        return lines
+
     def build_route_masters(self, gtfs_data: dict[str, pl.DataFrame | pl.LazyFrame]) -> None:
         """
         Create route_master relations for routes with the same ref.
@@ -489,11 +530,18 @@ class OSMRelationBuilder:
         if self.route_types:
             routes_lf = routes_lf.filter(pl.col("route_type").is_in(self.route_types))
 
+        total_routes = routes_lf.select(pl.len()).collect().item()
         routes_lf = self._filter_routes(routes_lf)
 
         # Collect routes to process
         routes_to_process = routes_lf.collect()
-        logger.info(f"Processing {routes_to_process.height} filtered routes")
+        selection = self._selection_summary(routes_to_process, total_routes)
+        # one record, so the list is not broken up by a timestamp on every line
+        report = "\n".join(selection)
+        if routes_to_process.is_empty():
+            logger.warning(report)
+        else:
+            logger.info(report)
 
         if routes_to_process.is_empty():
             return

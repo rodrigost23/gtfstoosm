@@ -511,6 +511,77 @@ class TestRouteFilters:
         assert self._ids(route_id_pattern="^20000101", route_ref_pattern="^11$") == []
 
 
+class TestSelectionSummary:
+    """The start-up report of which routes were selected."""
+
+    @staticmethod
+    def _routes(n):
+        return pl.DataFrame(
+            {
+                "route_id": [f"2000{i:02d}" for i in range(n)],
+                "route_short_name": [str(i) for i in range(n)],
+                "route_long_name": [f"Line {i}" for i in range(n)],
+                "route_desc": ["Parador" if i % 2 else "" for i in range(n)],
+            }
+        )
+
+    def test_few_routes_are_listed_with_ref_name_and_id(self):
+        lines = OSMRelationBuilder()._selection_summary(self._routes(2), 494)
+        assert lines[0] == "Selected 2 of 494 routes"
+        assert lines[1] == "  0  Line 0  [route_id 200000]"
+        assert lines[2] == "  1  Line 1 (Parador)  [route_id 200001]"
+
+    def test_many_routes_are_only_counted(self):
+        builder = OSMRelationBuilder()
+        lines = builder._selection_summary(
+            self._routes(builder.SELECTION_LIST_MAX + 1), 494
+        )
+        assert lines == [f"Selected {builder.SELECTION_LIST_MAX + 1} of 494 routes"]
+
+    def test_the_limit_itself_is_still_listed(self):
+        builder = OSMRelationBuilder()
+        lines = builder._selection_summary(
+            self._routes(builder.SELECTION_LIST_MAX), 494
+        )
+        assert len(lines) == builder.SELECTION_LIST_MAX + 1
+
+    def test_the_active_filters_are_shown(self):
+        builder = OSMRelationBuilder(
+            route_ref_pattern="^1[0-5]$", route_id_pattern="^2000", route_types=[702, 3]
+        )
+        first = builder._selection_summary(self._routes(1), 494)[0]
+        assert "ref ~ '^1[0-5]$'" in first
+        assert "route_id ~ '^2000'" in first
+        assert "route_type in [3, 702]" in first
+
+    def test_no_route_selected_says_so_and_explains_the_two_filters(self):
+        builder = OSMRelationBuilder(route_ref_pattern="^20000111110$")
+        lines = builder._selection_summary(self._routes(0), 494)
+        assert lines[0].startswith("No route selected out of 494")
+        assert "ref ~ '^20000111110$'" in lines[0]
+        assert "--route-id-pattern" in lines[1]
+
+    def test_no_route_without_filters_has_no_hint(self):
+        lines = OSMRelationBuilder()._selection_summary(self._routes(0), 0)
+        assert lines == ["No route selected out of 0"]
+
+    def test_routes_without_a_short_name_or_description_do_not_break(self):
+        routes = pl.DataFrame(
+            {
+                "route_id": ["A"],
+                "route_short_name": [None],
+                "route_long_name": ["Somewhere"],
+            },
+            schema={
+                "route_id": pl.Utf8,
+                "route_short_name": pl.Utf8,
+                "route_long_name": pl.Utf8,
+            },
+        )
+        lines = OSMRelationBuilder()._selection_summary(routes, 1)
+        assert lines[1] == "  -  Somewhere  [route_id A]"
+
+
 class TestBuildRouteMasters:
     """Tests for the build_route_masters method."""
 
