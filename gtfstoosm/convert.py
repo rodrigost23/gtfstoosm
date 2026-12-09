@@ -19,6 +19,7 @@ import requests
 
 from gtfstoosm import overpass
 from gtfstoosm.gtfs import GTFSFeed
+from gtfstoosm.logs import contextual, print_summary
 from gtfstoosm.osm import OSMElement, OSMNode, OSMRelation, OSMWay, RelationMember
 from gtfstoosm.schedule import (
     DAY_ORDER,
@@ -101,6 +102,7 @@ class OSMRelationBuilder:
         self.new_stops: list[OSMNode] = []
         # Existing platforms (nodes or ways) that got GTFS tags and go in <modify>
         self.modified_stops: list[OSMNode | OSMWay] = []
+        self.written_files: list[str] = []
         # (min_lat, min_lon, max_lat, max_lon) of the stops of every variant of a
         # ref, so the lookup of existing relations covers the line and not the city
         self._route_extent: dict[str, tuple[float, float, float, float]] = {}
@@ -465,7 +467,11 @@ class OSMRelationBuilder:
                 logger.debug(f"Attempting to match GTFS route '{route.tags.get('name')}' (shape_id: {route.tags.get('gtfs:shape_id')})")
                 match = assignments.get(id(route))
                 if not match:
-                    logger.debug("  No match found among existing OSM relations")
+                    logger.info(
+                        f"No existing OSM relation for '{route.tags.get('name')}' "
+                        f"(shape {route.tags.get('gtfs:shape_id')}): "
+                        + ("not created (--tags-only)" if self.tags_only else "will be created")
+                    )
                 else:
                     logger.info(
                         f"Matching GTFS route '{route.tags.get('name')}' to existing OSM relation {match.id}"
@@ -568,7 +574,10 @@ class OSMRelationBuilder:
                 route_info = routes_to_process.filter(
                     pl.col("route_id").cast(pl.Utf8) == route_ref
                 ).row(0, named=True)
-                logger.info(f"Processing route {route_ref}")
+                logger.info(
+                    f"Processing route {route_info.get('route_short_name') or '-'}"
+                    f" {route_info.get('route_long_name') or ''} (route_id {route_ref})"
+                )
             except pl.exceptions.OutOfBoundsError:
                 continue
 
@@ -587,7 +596,11 @@ class OSMRelationBuilder:
             trip_sequences = deduplicate_trips(trip_sequences)
 
             # Process each unique stop pattern
-            for trip_sequence in trip_sequences:
+            # Each variant's log lines are tagged "[ref · shape_id]"
+            ref_label = str(route_info.get("route_short_name") or route_ref)
+            for trip_sequence in contextual(
+                trip_sequences, lambda t: f"{ref_label} · {t.shape_id}"
+            ):
                 # Get the stop locations (with lat and long)
                 stop_locations = self._get_stop_locations(trip_sequence.stops, stops_table)
                 self._note_route_extent(
@@ -1314,6 +1327,7 @@ class OSMRelationBuilder:
             return []
 
         osm_elements: list[OSMNode | OSMWay] = []
+        unmatched: list[str] = []  # names of the stops with no platform in OSM
 
         # Calculate BBox from the stops with a buffer
         s, w, n, e = self._get_bbox(
@@ -1446,6 +1460,7 @@ class OSMRelationBuilder:
                 logger.debug(
                     f"No OSM stop found within {max_distance}m of GTFS stop at {stop_lat}, {stop_lon}"
                 )
+                unmatched.append(str(stop_row.get("name") or gtfs_stop_id))
                 if add_missing_stops:
                     new_stop = OSMNode(
                         id=-1 * string_to_unique_int(str(stop_row["stop_id"])),
@@ -1483,9 +1498,20 @@ class OSMRelationBuilder:
             self.new_stops.extend(new_stops_to_add)
             logger.debug(f"Added {len(new_stops_to_add)} new stops")
 
+        matched = len([i for i in osm_elements if i.id > 0])
+        created = len([i for i in osm_elements if i.id < 0])
         logger.info(
-            f"Found {len([i for i in osm_elements if i.id > 0])} OSM stop elements, created {len([i for i in osm_elements if i.id < 0])} (ordered)"
+            f"Stops: {matched} of {stops.height} matched in OSM"
+            + (f", {created} created" if add_missing_stops else "")
         )
+        if unmatched and not add_missing_stops:
+            shown = ", ".join(unmatched[:5]) + (
+                f" (+{len(unmatched) - 5} more)" if len(unmatched) > 5 else ""
+            )
+            logger.warning(
+                f"{len(unmatched)} stop(s) without a match in OSM, left out of the "
+                f"route (--add-missing-stops creates them): {shown}"
+            )
         return osm_elements
 
     def _calculate_distance(
@@ -1713,30 +1739,16 @@ class OSMRelationBuilder:
             output_path: Path to write the OSM XML file
         """
         logger.info(f"Writing OSM data to {output_path}")
+        self.written_files = []
 
         try:
-            # Separate elements for create and modify
-            if self.tags_only:
-                # Relations that don't exist in OSM would be created empty
-                to_create = []
-            else:
-                to_create = (
-                    [s for s in self.new_stops]
-                    + [n for n in self.nodes]
-                    + [r for r in self.relations if r.id < 0]
-                )
-            # Only include modified elements that have actual functional changes
-            modified_relations = [
-                r for r in self.relations if r.id > 0 and r.is_functionally_changed()
-            ]
-            modified_nodes = [
-                n for n in self.modified_stops if n.is_functionally_changed()
-            ]
+            to_create, modified_relations, modified_nodes = self._collect_changes()
 
             if not self.split or not modified_relations:
                 self._write_osc(
                     output_path, to_create, modified_relations + modified_nodes
                 )
+                self.written_files.append(output_path)
                 logger.info(f"Successfully wrote OSM data to {output_path}")
                 return
 
@@ -1750,6 +1762,7 @@ class OSMRelationBuilder:
                     to_create if first else [],
                     chunk + (modified_nodes if first else []),
                 )
+                self.written_files.append(path)
                 logger.info(f"Wrote {len(chunk)} relations to {path}")
             logger.info(
                 f"Successfully wrote {len(modified_relations)} relations "
@@ -1759,6 +1772,64 @@ class OSMRelationBuilder:
         except Exception as e:
             logger.error(f"Error writing OSM file: {str(e)}")
             raise OSError(f"Failed to write OSM file: {str(e)}") from e
+
+    def _collect_changes(
+        self,
+    ) -> tuple[list, list[OSMRelation], list[OSMNode | OSMWay]]:
+        """What goes in <create>, and the relations and stops that go in <modify>."""
+        if self.tags_only:
+            # Relations that don't exist in OSM would be created empty
+            to_create = []
+        else:
+            to_create = (
+                [s for s in self.new_stops]
+                + [n for n in self.nodes]
+                + [r for r in self.relations if r.id < 0]
+            )
+        # Only include modified elements that have actual functional changes
+        modified_relations = [
+            r for r in self.relations if r.id > 0 and r.is_functionally_changed()
+        ]
+        modified_nodes = [n for n in self.modified_stops if n.is_functionally_changed()]
+        return to_create, modified_relations, modified_nodes
+
+    def summary(self) -> list[tuple[str, str]]:
+        """(label, value) rows describing what the run produced."""
+        to_create, modified_relations, modified_stops = self._collect_changes()
+
+        def split_by_kind(relations: list[OSMRelation]) -> tuple[int, int]:
+            masters = sum(1 for r in relations if r.tags.get("type") == "route_master")
+            return len(relations) - masters, masters
+
+        new_routes, new_masters = split_by_kind(
+            [r for r in to_create if isinstance(r, OSMRelation)]
+        )
+        mod_routes, mod_masters = split_by_kind(modified_relations)
+        matched = [r for r in self.relations if r.id > 0]
+        unchanged = len(matched) - len(modified_relations)
+        new_nodes = [e for e in to_create if isinstance(e, OSMNode)]
+        mod_ways = sum(1 for s in modified_stops if isinstance(s, OSMWay))
+
+        rows = [
+            ("Routes", f"{new_routes} new, {mod_routes} modified"),
+            ("Route masters", f"{new_masters} new, {mod_masters} modified"),
+        ]
+        if unchanged:
+            rows.append(("Already up to date", f"{unchanged} matched relation(s) with no change"))
+        if not self.exclude_stops and not self.tags_only:
+            rows.append(
+                (
+                    "Stops",
+                    f"{len(new_nodes)} new, {len(modified_stops)} modified"
+                    + (f" ({mod_ways} mapped as ways)" if mod_ways else ""),
+                )
+            )
+        files = self.written_files
+        if len(files) == 1:
+            rows.append(("Output", files[0]))
+        elif files:
+            rows.append(("Output", f"{len(files)} files, from {files[0]} to {files[-1]}"))
+        return rows
 
     @staticmethod
     def _numbered_path(output_path: str, index: int) -> str:
@@ -1879,9 +1950,11 @@ def convert_gtfs_to_osm(
 
         # Write to file
         builder.write_to_file(osm_path)
+        print_summary(builder.summary())
 
         return True
 
     except Exception as e:
-        logger.error(f"Conversion failed: {str(e)}")
+        # reported once, by whoever called us (the CLI); the traceback is for -v
+        logger.debug(f"Conversion failed: {e}", exc_info=True)
         raise

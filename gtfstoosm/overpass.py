@@ -9,8 +9,11 @@ raised. There is deliberately no retry/backoff on a single mirror.
 """
 
 import logging
+from urllib.parse import urlparse
 
 import requests
+
+from gtfstoosm.errors import ExpectedError
 
 logger = logging.getLogger(__name__)
 
@@ -26,8 +29,25 @@ ENDPOINTS: list[str] = [
 USER_AGENT = "gtfstoosm/1.0 (https://github.com/whubsch/gtfstoosm)"
 
 
-class OverpassError(Exception):
+class OverpassError(ExpectedError):
     """Raised when every Overpass endpoint failed."""
+
+    def __init__(self, message: str, errors: list[str] | None = None):
+        super().__init__(message)
+        # one "host: reason" per mirror that failed
+        self.errors: list[str] = errors or []
+
+
+def _reason(error: Exception) -> str:
+    """A short, readable cause (requests' own messages run to several lines)."""
+    if isinstance(error, requests.Timeout):
+        return "timed out"
+    if isinstance(error, requests.ConnectionError):
+        return "connection failed"
+    if isinstance(error, ValueError):  # the body was not JSON
+        return "invalid response (not JSON, usually an overloaded server)"
+    text = str(error)
+    return text if len(text) <= 120 else text[:117] + "..."
 
 
 def query(
@@ -47,8 +67,9 @@ def query(
         OverpassError: if all mirrors failed
     """
     errors: list[str] = []
+    urls = endpoints or ENDPOINTS
 
-    for url in endpoints or ENDPOINTS:
+    for url in urls:
         try:
             # POST keeps large queries out of the URL (GET would hit length limits)
             response = requests.post(
@@ -69,7 +90,9 @@ def query(
             logger.debug(f"Overpass OK via {url}")
             return result
         except Exception as e:
-            logger.warning(f"Overpass mirror failed ({url}): {e}")
-            errors.append(f"{url}: {e}")
+            host = urlparse(url).hostname or url
+            logger.warning(f"Overpass mirror {host} failed: {_reason(e)}")
+            logger.debug(f"Overpass mirror {url} failed", exc_info=True)
+            errors.append(f"{host}: {_reason(e)}")
 
-    raise OverpassError("All Overpass endpoints failed: " + "; ".join(errors))
+    raise OverpassError(f"all {len(urls)} Overpass mirrors failed", errors=errors)

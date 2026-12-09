@@ -15,10 +15,12 @@ from typing import Optional, Union
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
+from gtfstoosm.errors import ExpectedError
+
 logger = logging.getLogger(__name__)
 
 
-class GTFSValidationError(Exception):
+class GTFSValidationError(ExpectedError):
     """Exception raised when GTFS feed validation fails."""
 
     pass

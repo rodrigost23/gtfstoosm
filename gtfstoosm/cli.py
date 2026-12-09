@@ -10,21 +10,9 @@ import os
 import sys
 
 from gtfstoosm.convert import convert_gtfs_to_osm
+from gtfstoosm.errors import ExpectedError
+from gtfstoosm.logs import setup_logging
 from gtfstoosm.utils import parse_tag_string
-
-
-def setup_logging(verbose: bool = False) -> None:
-    """
-    Set up logging configuration.
-
-    Args:
-        verbose: Whether to enable verbose logging
-    """
-    log_level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=log_level,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
 
 
 def parse_args(args: list[str] | None = None) -> argparse.Namespace:
@@ -280,11 +268,15 @@ def main(args: list[str] | None = None) -> int:
         convert_gtfs_to_osm(parsed_args.input_feed, parsed_args.output_file, **options)
 
         logger.info("Conversion completed successfully")
-        logger.info(f"Output OSM file: {parsed_args.output_file}")
         return 0
 
+    except ExpectedError as e:
+        # Raised on purpose to stop the run: not a bug, so no traceback (unless -v)
+        logger.error(f"Conversion failed: {e}", exc_info=parsed_args.verbose)
+        return 1
     except Exception as e:
-        logger.error(f"Conversion failed: {str(e)}", exc_info=True)
+        # Not one of ours: this is probably a bug, so the traceback is kept
+        logger.error(f"Conversion failed: {e}", exc_info=True)
         return 1
 
 

@@ -1,62 +1,55 @@
 import random
 import re
-import sys
-import time
 from collections.abc import Iterable, Iterator
 from typing import TypeVar
 
 import atlus
 from pydantic import BaseModel
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    TextColumn,
+    TimeElapsedColumn,
+    TimeRemainingColumn,
+)
+from rich.progress import Progress as RichProgress
+
+from gtfstoosm.logs import console
 
 T = TypeVar("T")
 
 
 class Progress:
-    """Minimal stderr progress bar (no extra dependency).
-
-    On a terminal it redraws a single line; otherwise it prints a line every 10%
-    so logs from pipes/CI stay readable.
+    """
+    Progress bar on the shared console, so log lines appear above it instead of
+    breaking it. Off a terminal rich prints the final state once.
     """
 
     def __init__(self, total: int, desc: str = "", enabled: bool = True):
-        self.total = total
-        self.desc = desc
         self.enabled = enabled and total > 0
-        self.count = 0
-        self.start = time.monotonic()
-        self._tty = sys.stderr.isatty()
-        self._last_decile = -1
-
-    def update(self, n: int = 1) -> None:
-        self.count += n
+        self._bar: RichProgress | None = None
         if not self.enabled:
             return
-        if self._tty:
-            self._draw()
-        else:
-            decile = self.count * 10 // self.total
-            if decile != self._last_decile:
-                self._last_decile = decile
-                self._draw(newline=True)
-
-    def _draw(self, newline: bool = False) -> None:
-        frac = min(self.count / self.total, 1.0)
-        elapsed = time.monotonic() - self.start
-        eta = elapsed / frac - elapsed if frac > 0 else 0
-        filled = int(frac * 24)
-        line = (
-            f"{self.desc} [{'#' * filled}{'-' * (24 - filled)}] "
-            f"{self.count}/{self.total} {frac:4.0%} "
-            f"elapsed {elapsed:.0f}s eta {eta:.0f}s"
+        bar = RichProgress(
+            TextColumn("{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            console=console,
         )
-        end = "\n" if newline else "\r"
-        sys.stderr.write(f"{line}{end}")
-        sys.stderr.flush()
+        self._task = bar.add_task(desc, total=total)
+        bar.start()
+        self._bar = bar
+
+    def update(self, n: int = 1) -> None:
+        if self._bar is not None:
+            self._bar.advance(self._task, n)
 
     def close(self) -> None:
-        if self.enabled and self._tty:
-            sys.stderr.write("\n")
-            sys.stderr.flush()
+        if self._bar is not None:
+            self._bar.stop()
+            self._bar = None
 
     def wrap(self, items: Iterable[T]) -> Iterator[T]:
         try:

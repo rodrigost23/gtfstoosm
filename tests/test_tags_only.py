@@ -209,7 +209,7 @@ class TestIndexedSchedule:
 
 
 class TestProgress:
-    def test_wrap_counts_and_logs_deciles_when_not_a_tty(self, capsys):
+    def test_wrap_yields_every_item_and_ends_at_the_total(self, capsys):
         bar = Progress(20, "Routes")
         assert list(bar.wrap(range(20))) == list(range(20))
         err = capsys.readouterr().err

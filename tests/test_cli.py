@@ -417,6 +417,41 @@ class TestMain:
         assert exit_code == 1
         assert "Conversion failed: Test error" in caplog.text
 
+    @staticmethod
+    def _failing_run(tmp_path, caplog, error, extra=()):
+        input_file = tmp_path / "input.zip"
+        input_file.touch()
+        args = ["-i", str(input_file), "-o", str(tmp_path / "o.osm"), *extra]
+        with patch("gtfstoosm.cli.convert_gtfs_to_osm", side_effect=error):
+            with caplog.at_level(logging.ERROR):
+                code = main(args)
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        return code, errors
+
+    def test_expected_error_is_one_line_without_traceback(self, tmp_path, caplog):
+        from gtfstoosm.overpass import OverpassError
+
+        code, errors = self._failing_run(
+            tmp_path, caplog, OverpassError("all 6 Overpass mirrors failed")
+        )
+        assert code == 1
+        assert len(errors) == 1
+        assert "Conversion failed: all 6 Overpass mirrors failed" in errors[0].getMessage()
+        assert not errors[0].exc_info
+
+    def test_expected_error_shows_the_traceback_with_verbose(self, tmp_path, caplog):
+        from gtfstoosm.overpass import OverpassError
+
+        _, errors = self._failing_run(
+            tmp_path, caplog, OverpassError("down"), extra=("-v",)
+        )
+        assert errors[0].exc_info is not None
+
+    def test_unexpected_error_keeps_its_traceback(self, tmp_path, caplog):
+        code, errors = self._failing_run(tmp_path, caplog, KeyError("boom"))
+        assert code == 1
+        assert errors[0].exc_info is not None
+
     @patch("gtfstoosm.cli.convert_gtfs_to_osm")
     def test_main_with_verbose_logging(self, mock_convert, tmp_path, caplog):
         """Test that verbose flag enables debug logging."""
