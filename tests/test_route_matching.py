@@ -51,6 +51,43 @@ def _four_variants():
     ]
 
 
+class TestTerminalsScoredSeparately:
+    """Tags-only: no stops, so each terminal name is the only evidence."""
+
+    def _ref40(self):
+        six = _gtfs(-1, "6otz", [], "Terminal Paulo da Portela :: Plataforma A", "Terminal Alvorada :: Plataforma B5")
+        rdr3 = _gtfs(-2, "rdr3", [], "Terminal Alvorada :: Plataforma B5", "Terminal Paulo da Portela :: Plataforma B")
+        jardim = _rel(5939939, [], "Alvorada", "Madureira", **{"gtfs:route_id": "R11"})
+        madureira = _rel(5943267, [], "Madureira", "Alvorada", **{"gtfs:route_id": "R11"})
+        return [six, rdr3], [jardim, madureira]
+
+    def test_ref40_each_variant_pairs_with_the_relation_it_ends_at(self):
+        variants, existing = self._ref40()
+        expected = {"6otz": 5943267, "rdr3": 5939939}
+        assert _assign(variants, existing) == expected
+        assert _assign(variants, list(reversed(existing))) == expected
+
+    def test_ref35_each_variant_pairs_with_the_relation_it_ends_at(self):
+        b9_to_manaceia = _gtfs(-1, "evqb", [], "Terminal Alvorada :: Plataforma B9", "Madureira-Manaceia")
+        manaceia_to_b9 = _gtfs(-2, "83ve", [], "Madureira-Manaceia", "Terminal Alvorada :: Plataforma B9")
+        to_portela = _rel(14385634, [], "Alvorada", "Terminal Paulo de Portela", **{"gtfs:route_id": "R11"})
+        to_alvorada = _rel(19211176, [], "Terminal Paulo da Portela", "Alvorada", **{"gtfs:route_id": "R11"})
+        got = _assign([b9_to_manaceia, manaceia_to_b9], [to_portela, to_alvorada])
+        assert got == {"evqb": 14385634, "83ve": 19211176}
+
+    def test_one_reversed_terminal_vetoes_the_pair_even_with_a_shared_identity_tag(self):
+        # starts at Alvorada like the candidate's end, but its other end is elsewhere
+        route = _gtfs(-1, "x", [], "Alvorada", "Bar")
+        existing = _rel(7, [], "Baz", "Alvorada", **{"gtfs:route_id": "R11"})
+        assert _assign([route], [existing]) == {}
+
+    def test_a_single_agreeing_terminal_beats_a_name_only_match(self):
+        route = _gtfs(-1, "x", [], "Santa Cruz", "Foo")
+        name_only = _rel(8, [], "Nope", "Nada", **{"gtfs:route_id": "R11"})
+        one_end = _rel(9, [], "Santa Cruz", "Bar", **{"gtfs:route_id": "R11"})
+        assert _assign([route], [name_only, one_end]) == {"x": 9}
+
+
 class TestRouteName:
     name = staticmethod(OSMRelationBuilder._route_name)
 
@@ -286,7 +323,7 @@ class TestDirectionAndContent:
 
 
 class TestGtfsNameOnRelations:
-    """An existing name is never overwritten; the feed's name goes to gtfs:name."""
+    """An existing name is never overwritten; the feed's name goes to an XML comment."""
 
     @staticmethod
     def _merge(existing, gtfs_name, tags_only=False):
@@ -294,21 +331,29 @@ class TestGtfsNameOnRelations:
             existing, {"name": gtfs_name, "ref": "11"}
         )
 
-    def test_a_different_name_is_kept_and_the_feed_name_recorded(self):
+    @staticmethod
+    def _comment(kept, feed):
+        return OSMRelationBuilder._feed_name_comment(kept, feed)
+
+    def test_a_different_name_is_kept_and_the_feed_name_is_a_comment(self):
         merged = self._merge({"name": "BRT 11: Santa Cruz → Alvorada"}, "11 Santa Cruz - Alvorada (Parador)")
         assert merged["name"] == "BRT 11: Santa Cruz → Alvorada"
-        assert merged["gtfs:name"] == "11 Santa Cruz - Alvorada (Parador)"
+        assert "gtfs:name" not in merged
+        assert self._comment(merged["name"], "11 Santa Cruz - Alvorada (Parador)") == (
+            "GTFS name: 11 Santa Cruz - Alvorada (Parador)"
+        )
 
-    def test_the_same_name_adds_nothing(self):
-        assert "gtfs:name" not in self._merge({"name": "11 A - B"}, "11 A - B")
+    def test_the_same_name_has_no_comment(self):
+        assert self._comment("11 A - B", "11 A - B") == ""
 
-    def test_an_escaped_feed_name_that_is_the_same_text_adds_nothing(self):
-        assert "gtfs:name" not in self._merge({"name": "11 A & B"}, "11 A &amp; B")
+    def test_an_escaped_feed_name_that_is_the_same_text_has_no_comment(self):
+        assert self._comment("11 A & B", "11 A &amp; B") == ""
 
-    def test_it_follows_the_feed_in_both_modes(self):
+    def test_the_merge_adds_no_gtfs_name_in_either_mode(self):
         for tags_only in (False, True):
             merged = self._merge({"name": "Mine", "gtfs:name": "Old"}, "New", tags_only)
-            assert merged["name"] == "Mine" and merged["gtfs:name"] == "New"
+            assert merged["name"] == "Mine" and merged["gtfs:name"] == "Old"
+            assert self._comment(merged["name"], "New") == "GTFS name: New"
 
     def test_without_an_existing_name_there_is_nothing_to_record(self):
         assert "gtfs:name" not in self._merge({"ref": "11"}, "11 A - B")

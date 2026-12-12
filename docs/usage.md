@@ -27,8 +27,18 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
 - `--exclude-routes`: Exclude routes from the output (default: False)
 - `--add-missing-stops`: Add stops that are missing from the OSM database to the output (default: False)
   - Note: Cannot be used with `--exclude-stops`
+- `--way-matcher {graph,valhalla}`: How the ways of each route are found (default: `graph`)
+  - `graph` downloads the current roads from Overpass and searches the cheapest legal path from stop to stop. The GTFS shape only prices the roads (the closer, the cheaper; roads made for buses are cheaper still). The ways come out connected and follow one-way streets. A way used only in part is kept whole and logged, since splitting ways is not done. If Overpass cannot be reached, the route gets no ways
+  - `valhalla` map-matches the GTFS shape on the public Valhalla server's road network. Its map can be older than OSM, so ways split or added recently can be skipped, and the result is not checked for gaps
+- `--html-report`: Also write an interactive HTML report next to the output file, with the same base name (`out.osc` → `out.html`) (default: False)
+  - One page for all the route variants of the run, chosen from a drop-down: the existing OSM relation's ways against the generated ones, with the GTFS shape and the stops
+  - Zoom, pan, layer toggles and a popup with the way ID and name on click. The base map is Colorful (VersaTiles), so it needs an internet connection
+  - Geometry comes from the OSM API's JSON endpoints. If the report fails, the `.osc` is still written and a warning is logged
 - `--overwrite`: Replace every tag the feed gives on existing relations and platforms, names included (`name`, `from`, `to`, `opening_hours`, `interval`...). Tags the feed does not give are kept, and nothing is deleted. Without it, names and `from`/`to` are never changed. Works in a normal run, unlike `--tags-only`
-  - `--merge-strategy overwrite` is a different thing: it only sets the `version` attribute of the output (conflict or not), it does not change any tag
+- `--force-conflict`: Write existing relations with the version before the current one (never below 1), so JOSM shows a conflict to resolve instead of applying them directly (default: False)
+  - It only sets the `version` attribute of the output, it does not change any tag, and it is not the same as `--overwrite`
+  - Without it, existing relations are written with the version they had when they were downloaded, so JOSM applies them directly
+  - A relation at version 1 still applies without a conflict, and so does one that is not matched to an existing relation
 
 #### Tags-only mode
 
@@ -38,7 +48,7 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
   - Overwritten from GTFS: `from`, `to`, `colour`, `network`, `opening_hours`, `interval` and the `gtfs:*` link tags. Only the keys GTFS actually computed are replaced
   - Filled only when missing: `operator` (GTFS gives the agency, which is usually the network, not the company running the line), `duration`
   - Never touched: `name`, `description`
-  - `gtfs:name`: when the relation keeps a `name` that differs from the one the feed gives (`<ref> <long name> (<description>)`), the feed's name is recorded in `gtfs:name` and kept current on later runs. It is not added when the names are the same, or when the relation has no `name`. Existing platforms get the same: an existing stop name is kept, and the feed's `stop_name` goes to `gtfs:name` when it differs
+  - Feed name: when the relation keeps a `name` that differs from the one the feed gives (`<ref> <long name> (<description>)`), the feed's name is written as an XML comment (`<!-- GTFS name: ... -->`) before the element, not as a tag. It is not written when the names are the same, and it only appears in the output when the element has other changes. Existing platforms get the same: an existing stop name is kept, and the feed's `stop_name` goes in the comment when it differs. Older `gtfs:name` tags are left as they are
   - **No tag is ever deleted.** If GTFS does not compute an interval, a hand-mapped `interval` or `interval:conditional` stays as it is
   - `opening_hours` runs from the first departure to the last arrival of the variant, per group of days; for frequency-based trips it runs from the start to the end of the frequency windows. Sunday always carries `PH` (`Su,PH`, `Sa-Su,PH`)
   - `interval` is the dominant headway (the one that covers most service time), from `frequencies.txt` when the feed has it, otherwise from the gaps between departures at the first stop. `interval:conditional` is never generated, and an existing one is left untouched
@@ -75,9 +85,10 @@ python -m gtfstoosm.cli --input /path/to/gtfs.zip --output output.osc
     For a way, the distance is measured to its line (to the nearest point of it, and `0` inside
     a closed way), not to its centre, so a stop at the end of a long platform or at the corner
     of a terminal still matches. A way matched this way is added to the route as a `way`
-    member with `role=platform`, and gets the same GTFS tags as a node. A way with no `highway`
-    tag gets `highway=platform` (`highway=bus_stop` is for nodes); an existing `highway` tag is
-    never rewritten. Ways tagged only `highway=platform` + `bus=yes` are found too
+    member with `role=platform`, and gets the same GTFS tags as a node, except `highway`: a way
+    gets no `highway` tag from the tool (`public_transport=platform` is enough; `highway=bus_stop`
+    is for nodes). An existing `highway` tag is never rewritten. Ways tagged only
+    `highway=platform` + `bus=yes` are found too
   - Order of matching: an existing `gtfs:stop_id`, then an existing `ref` equal to the stop's
     `platform_code` or `stop_code` (ignoring case and spaces), then a platform with a very similar
     `name`, then the nearest platform. A `ref` match wins over a nearer node or way, but must be

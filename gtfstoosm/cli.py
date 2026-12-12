@@ -103,6 +103,32 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--way-matcher",
+        dest="way_matcher",
+        choices=["valhalla", "graph"],
+        default="graph",
+        help=(
+            "How the ways of each route are found. 'graph' (default) searches the "
+            "current OSM roads (downloaded from Overpass) stop by stop, so the ways "
+            "are connected, follow one-way streets and prefer bus-only roads. "
+            "'valhalla' map-matches the GTFS shape on the public Valhalla server's "
+            "road network instead"
+        ),
+    )
+
+    parser.add_argument(
+        "--html-report",
+        dest="html_report",
+        action="store_true",
+        default=False,
+        help=(
+            "Also write an interactive HTML report next to the output file (same name, "
+            ".html): each route's existing OSM ways against the generated ones, with the "
+            "GTFS shape and stops. Downloads the geometry from the OSM API"
+        ),
+    )
+
+    parser.add_argument(
         "--add-missing-stops",
         dest="add_missing_stops",
         action="store_true",
@@ -177,11 +203,15 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     )
 
     parser.add_argument(
-        "--merge-strategy",
-        dest="merge_strategy",
-        choices=["conflict", "overwrite"],
-        default="conflict",
-        help="Merge strategy for existing relations (default: conflict)",
+        "--force-conflict",
+        dest="force_conflict",
+        action="store_true",
+        default=False,
+        help=(
+            "Write existing relations with the version before the current one (never "
+            "below 1), so JOSM shows a conflict to resolve instead of applying them "
+            "directly. A relation at version 1 still applies without one"
+        ),
     )
 
     parser.add_argument(
@@ -310,10 +340,12 @@ def main(args: list[str] | None = None) -> int:
             "relation_tags": parse_tag_string(parsed_args.relation_tags)
             if parsed_args.relation_tags
             else None,
-            "merge_strategy": parsed_args.merge_strategy,
+            "force_conflict": parsed_args.force_conflict,
             "tags_only": parsed_args.tags_only,
             "overwrite": parsed_args.overwrite,
             "split": parsed_args.split,
+            "way_matcher": parsed_args.way_matcher,
+            "html_report": parsed_args.html_report,
             "jobs": parsed_args.jobs,
             "show_progress": not parsed_args.no_progress,
             # "route_types": parsed_args.route_types,

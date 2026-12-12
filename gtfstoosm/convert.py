@@ -63,6 +63,10 @@ def _element_to_relation(el: dict) -> OSMRelation:
     return rel
 
 
+# How the ways of a route are found (--way-matcher)
+WAY_MATCHERS = ("valhalla", "graph")
+
+
 class OSMRelationBuilder:
     """Class for building OSM relations from GTFS data."""
 
@@ -82,19 +86,30 @@ class OSMRelationBuilder:
         route_id_pattern: str | None = None,
         route_ref_pattern: str | None = None,
         relation_tags: dict[str, str] | None = None,
-        merge_strategy: str = "conflict",
+        force_conflict: bool = False,
         tags_only: bool = False,
         overwrite: bool = False,
         jobs: int = 2,
         show_progress: bool = False,
         split: int | None = None,
+        way_matcher: str = "graph",
+        html_report: bool = False,
     ):
         """
         Initialize the OSM relation builder.
 
         When ``tags_only`` is set, no stops or ways are processed. Only relations
         that already exist in OSM are updated (tags only); their members are kept.
+
+        ``way_matcher`` picks how the ways of a route are found: ``graph`` (default)
+        searches the current OSM roads stop by stop (see :mod:`gtfstoosm.pathfinding`),
+        ``valhalla`` map-matches the GTFS shape on Valhalla's road network.
         """
+        if way_matcher not in WAY_MATCHERS:
+            raise ValueError(
+                f"Unknown way matcher '{way_matcher}', expected one of: "
+                + ", ".join(WAY_MATCHERS)
+            )
         self.exclude_stops: bool = exclude_stops
         self.exclude_routes: bool = exclude_routes
         self.add_missing_stops: bool = add_missing_stops
@@ -116,13 +131,21 @@ class OSMRelationBuilder:
         self.route_id_pattern: str | None = route_id_pattern
         self.route_ref_pattern: str | None = route_ref_pattern
         self.relation_tags: dict[str, str] | None = relation_tags
-        self.merge_strategy: str = merge_strategy
+        # --force-conflict: existing relations are written with an older version, so
+        # JOSM shows a conflict instead of applying them
+        self.force_conflict: bool = force_conflict
         self.tags_only: bool = tags_only
         # --overwrite: every tag GTFS gives replaces the one in OSM (names included)
         self.overwrite: bool = overwrite
         self.jobs: int = max(1, jobs)
         self.show_progress: bool = show_progress
         self.split: int | None = split
+        self.way_matcher: str = way_matcher
+        # Route variants for the HTML report: (relation, shape points, stop rows)
+        self.html_report: bool = html_report
+        self._report_routes: list[tuple[OSMRelation, list, list]] = []
+        # Roads downloaded for the graph matcher, shared by every route of the run
+        self._road_fetcher = None
         # Per-run caches so big lazy CSVs are scanned once, not once per trip
         self._trip_times_cache: tuple[int, dict] | None = None
         self._variant_trips_cache: tuple[int, dict] | None = None
@@ -233,13 +256,17 @@ class OSMRelationBuilder:
                 if k not in merged:
                     merged[k] = v
 
-        # The name in OSM is never overwritten; when it differs from the feed's, the
-        # feed's stays on record in gtfs:name (kept current, as the other gtfs:* tags)
-        gtfs_name = gtfs_tags.get("name")
-        if gtfs_name and merged.get("name") and merged["name"] != html.unescape(gtfs_name):
-            merged["gtfs:name"] = gtfs_name
-
         return merged
+
+    @staticmethod
+    def _feed_name_comment(kept_name: str | None, feed_name: str | None) -> str:
+        """
+        The XML comment that records the feed's name when the OSM name is kept and
+        differs from it, or an empty string.
+        """
+        if not feed_name or not kept_name or kept_name == html.unescape(feed_name):
+            return ""
+        return f"GTFS name: {feed_name}"
 
     def _filter_routes(self, routes_lf: pl.LazyFrame) -> pl.LazyFrame:
         """
@@ -502,14 +529,17 @@ class OSMRelationBuilder:
                 master.original_members = existing["master"].members.copy()
                 
                 # Use Faithful Editor merging strategy for tags
+                feed_name = master.tags.get("name")
                 master.tags = self._merge_tags(existing["master"].tags, master.tags)
+                master.xml_comment = self._feed_name_comment(
+                    master.tags.get("name"), feed_name
+                )
 
                 if self.tags_only:
                     # Keep the master's members exactly as they are in OSM
                     master.members = existing["master"].members.copy()
 
-                # Always force conflict to version="1" when matching existing relations
-                master.force_conflict = (self.merge_strategy == "conflict")
+                master.force_conflict = self.force_conflict
 
             # Match variants to this master by searching CURRENT relations list
             # We ONLY look for type=route to avoid recursive master nesting
@@ -530,7 +560,11 @@ class OSMRelationBuilder:
             )
 
             for route in master_variants:
-                logger.debug(f"Attempting to match GTFS route '{route.tags.get('name')}' (shape_id: {route.tags.get('gtfs:shape_id')})")
+                logger.debug(
+                    f"Attempting to match GTFS route '{route.tags.get('name')}' "
+                    f"(shape_id: {route.tags.get('gtfs:shape_id')}, "
+                    f"from '{route.tags.get('from')}' to '{route.tags.get('to')}')"
+                )
                 match = assignments.get(id(route))
                 if not match:
                     logger.info(
@@ -556,14 +590,17 @@ class OSMRelationBuilder:
                     route.original_members = match.members.copy()
 
                     # Use Faithful Editor merging strategy for tags
+                    feed_name = route.tags.get("name")
                     route.tags = self._merge_tags(match.tags, route.tags)
+                    route.xml_comment = self._feed_name_comment(
+                        route.tags.get("name"), feed_name
+                    )
 
                     if self.tags_only:
                         # Keep the route's members exactly as they are in OSM
                         route.members = match.members.copy()
 
-                    # Always force conflict to version="1" when matching existing relations
-                    route.force_conflict = (self.merge_strategy == "conflict")
+                    route.force_conflict = self.force_conflict
 
                 # Only add as member if not already present (never in tags-only mode:
                 # an existing master keeps its members, a new one is not emitted)
@@ -571,6 +608,13 @@ class OSMRelationBuilder:
                     m.type == "relation" and m.ref == route.id for m in master.members
                 ):
                     master.add_member(osm_type="relation", ref=route.id)
+
+            # Every variant is already a member of the existing master: keep its members
+            # in their current order (a reordering alone is not a change)
+            if existing["master"] and not self.tags_only:
+                in_master = {m.ref for m in existing["master"].members if m.type == "relation"}
+                if all(route.id in in_master for route in master_variants):
+                    master.members = existing["master"].members.copy()
 
             self.relations.append(master)
 
@@ -677,11 +721,16 @@ class OSMRelationBuilder:
                     str(route_info.get("route_short_name", "")), stop_locations
                 )
 
-                # Fetch route ways using Valhalla
+                # Fetch the route's ways (Valhalla or the graph matcher)
                 osm_way_ids = []
                 if not self.exclude_routes:
                     osm_way_ids = self._get_route_ways(
-                        trip_sequence.shape_id, shapes_table
+                        trip_sequence.shape_id, shapes_table, stop_locations
+                    )
+                report_points = None
+                if self.html_report:
+                    report_points = self._shape_and_stops(
+                        trip_sequence.shape_id, shapes_table, stop_locations
                     )
                 
                 stop_objects = []
@@ -794,6 +843,8 @@ class OSMRelationBuilder:
                     relation.add_member(osm_type="way", ref=way_id)
 
                 self.relations.append(relation)
+                if report_points is not None:
+                    self._report_routes.append((relation, *report_points))
 
     def _get_trip_times(
         self, stop_times: pl.DataFrame | pl.LazyFrame
@@ -1078,8 +1129,10 @@ class OSMRelationBuilder:
 
         None means the two run in opposite directions and must never be paired.
         0 means no evidence either way; higher means more shared stops (Jaccard)
-        plus a bonus when from/to agree. Express and local services of one
-        line share most stops, so the variant with the larger overlap wins.
+        plus a bonus for each terminal that agrees (from and to are scored
+        separately, since GTFS and OSM often name only one end the same way).
+        Express and local services of one line share most stops, so the
+        variant with the larger overlap wins.
         """
         mine = [
             (m.type, m.ref) for m in route.members if m.role in self.PLATFORM_ROLES
@@ -1102,11 +1155,16 @@ class OSMRelationBuilder:
 
         r_from, r_to = route.tags.get("from"), route.tags.get("to")
         e_from, e_to = existing.tags.get("from"), existing.tags.get("to")
-        straight = self._loosely_same(r_from, e_from) and self._loosely_same(r_to, e_to)
-        swapped = self._loosely_same(r_from, e_to) and self._loosely_same(r_to, e_from)
-        if swapped and not straight:
+        start = self._loosely_same(r_from, e_from)
+        end = self._loosely_same(r_to, e_to)
+        rev_start = self._loosely_same(r_from, e_to)
+        rev_end = self._loosely_same(r_to, e_from)
+        if rev_start and rev_end and not (start and end):
             return None
-        return score + (0.5 if straight else 0.0)
+        if not (mine and theirs) and (rev_start or rev_end) and not (start or end):
+            # no stops to tell the direction apart: a reversed terminal vetoes the pair
+            return None
+        return score + (0.25 if start else 0.0) + (0.25 if end else 0.0)
 
     def _assign_existing_routes(
         self,
@@ -1121,6 +1179,9 @@ class OSMRelationBuilder:
         gtfs:shape_id first, then by the best stop overlap and direction.
         Variants left without a pair become new relations.
         """
+        def describe(rel: OSMRelation) -> str:
+            return f"from '{rel.tags.get('from')}' to '{rel.tags.get('to')}'"
+
         pairs: list[tuple[float, int, int]] = []
         for i, route in enumerate(routes):
             shape = route.tags.get("gtfs:shape_id")
@@ -1130,6 +1191,10 @@ class OSMRelationBuilder:
                     continue
                 score = self._route_affinity(route, existing)
                 if score is None:
+                    logger.debug(
+                        f"  '{shape}' ({describe(route)}) vs {existing.id} "
+                        f"({describe(existing)}): opposite direction, not paired"
+                    )
                     continue
                 if score == 0:
                     # no stops or from/to to compare: only the weak identity tags
@@ -1141,6 +1206,11 @@ class OSMRelationBuilder:
                         )
                     )
                     if not weak:
+                        logger.debug(
+                            f"  '{shape}' ({describe(route)}) vs {existing.id} "
+                            f"({describe(existing)}): no shared stops, from/to or "
+                            f"identity tag, not paired"
+                        )
                         continue
                     score = 0.01
                 pairs.append((score, i, j))
@@ -1148,10 +1218,17 @@ class OSMRelationBuilder:
         assignments: dict[int, OSMRelation] = {}
         taken: set[int] = set()
         for score, i, j in sorted(pairs, key=lambda p: -p[0]):
-            if id(routes[i]) in assignments or j in taken:
+            if id(routes[i]) in assignments:
+                continue
+            if j in taken:
+                logger.debug(
+                    f"  '{routes[i].tags.get('gtfs:shape_id')}' vs {candidates[j].id} "
+                    f"(score {score:.2f}): relation already taken by another variant"
+                )
                 continue
             logger.debug(
-                f"  '{routes[i].tags.get('gtfs:shape_id')}' -> {candidates[j].id} (score {score:.2f})"
+                f"  '{routes[i].tags.get('gtfs:shape_id')}' ({describe(routes[i])}) -> "
+                f"{candidates[j].id} ({describe(candidates[j])}) (score {score:.2f})"
             )
             assignments[id(routes[i])] = candidates[j]
             taken.add(j)
@@ -1456,11 +1533,12 @@ class OSMRelationBuilder:
             node.tags["public_transport"] = "platform"
             modified = True
 
-        # highway=bus_stop is for a node (the pole); a platform drawn as a way or
-        # area is tagged highway=platform. An existing highway/railway tag is kept.
+        # highway=bus_stop is for a node (the pole). A platform drawn as a way gets no
+        # highway tag from us, public_transport=platform is enough. An existing
+        # highway/railway tag is kept.
         has_infrastructure_tag = any(k in ["highway", "railway"] for k in node.tags)
-        if not has_infrastructure_tag:
-            node.tags["highway"] = "platform" if isinstance(node, OSMWay) else "bus_stop"
+        if not has_infrastructure_tag and not isinstance(node, OSMWay):
+            node.tags["highway"] = "bus_stop"
             modified = True
 
         gtfs_name = str(stop_row["name"])
@@ -1470,12 +1548,8 @@ class OSMRelationBuilder:
         elif "name" not in node.tags:
             node.tags["name"] = gtfs_name
             modified = True
-        elif node.tags["name"] != gtfs_name:
-            # the name in OSM is kept; the feed's one stays on record in gtfs:name
-            escaped = html.escape(gtfs_name, quote=True)  # tag values go to the XML as they are
-            if node.tags.get("gtfs:name") not in (gtfs_name, escaped):
-                node.tags["gtfs:name"] = escaped
-                modified = True
+        # the name in OSM is kept; when it differs, the feed's one is recorded in a comment
+        node.xml_comment = self._feed_name_comment(node.tags.get("name"), gtfs_name)
 
         return modified
 
@@ -1791,6 +1865,137 @@ class OSMRelationBuilder:
         return stop_locations
 
     def _get_route_ways(
+        self,
+        shape_id: str | int,
+        shapes: pl.DataFrame | pl.LazyFrame,
+        stop_locations: pl.DataFrame,
+    ) -> list[int]:
+        """OSM way IDs of a route, found by the matcher chosen with ``way_matcher``."""
+        if self.way_matcher == "graph":
+            return self._get_route_ways_graph(shape_id, shapes, stop_locations)
+        return self._get_route_ways_valhalla(shape_id, shapes)
+
+    @staticmethod
+    def _shape_and_stops(
+        shape_id: str | int,
+        shapes: pl.DataFrame | pl.LazyFrame,
+        stop_locations: pl.DataFrame,
+    ) -> tuple[list[tuple[float, float]], list[tuple[str, float, float]]]:
+        """The GTFS shape (lat, lon points) and the stops (id, lat, lon) of a trip pattern."""
+        shapes_lf = shapes if isinstance(shapes, pl.LazyFrame) else shapes.lazy()
+        shape_points = (
+            shapes_lf.filter(pl.col("shape_id").cast(pl.Utf8) == str(shape_id))
+            .sort("shape_pt_sequence")
+            .select(
+                pl.col("shape_pt_lat").cast(pl.Float64).alias("lat"),
+                pl.col("shape_pt_lon").cast(pl.Float64).alias("lon"),
+            )
+            .collect()
+            .rows()
+        )
+        stop_rows = [
+            (str(stop_id), float(lat), float(lon))
+            for stop_id, lat, lon in stop_locations.select(["stop_id", "lat", "lon"]).rows()
+        ]
+        return [(float(a), float(b)) for a, b in shape_points], stop_rows
+
+    def write_html_report(self, path: str) -> None:
+        """
+        Write the interactive HTML report of the built routes to ``path``.
+
+        Each route shows its existing OSM relation's ways (when it matched one) next
+        to the ways generated here, with the GTFS shape and the stops.
+        """
+        from gtfstoosm import report
+
+        routes = []
+        for relation, shape, stops in self._report_routes:
+            existing = relation.id if relation.id > 0 else None
+            live = []
+            if existing is not None:
+                live = [
+                    m.ref
+                    for m in relation.original_members
+                    if m.type == "way" and not report.is_stop_or_platform(m.role)
+                ]
+            graph = [
+                m.ref
+                for m in relation.members
+                if m.type == "way" and not report.is_stop_or_platform(m.role)
+            ]
+            routes.append(
+                report.ReportRoute(
+                    name=relation.tags.get("name", ""),
+                    ref=relation.tags.get("ref", ""),
+                    existing_id=existing,
+                    shape=shape,
+                    stops=stops,
+                    live_ways=live,
+                    graph_ways=graph,
+                )
+            )
+        report.write_report(path, routes, title="GTFS routes: existing OSM vs generated")
+        logger.info(f"Wrote the HTML report to {path}")
+
+    def _get_route_ways_graph(
+        self,
+        shape_id: str | int,
+        shapes: pl.DataFrame | pl.LazyFrame,
+        stop_locations: pl.DataFrame,
+    ) -> list[int]:
+        """
+        Get OSM way IDs for a route by searching the current OSM roads stop by stop.
+
+        The roads come from Overpass; the GTFS shape only prices them. If Overpass
+        cannot be reached the route gets no ways (and a warning), never a guess.
+        """
+        # Imported here so Valhalla keeps working where these libraries are missing
+        from gtfstoosm import pathfinding, roads
+
+        if not shape_id or stop_locations.is_empty():
+            return []
+
+        shape_points, stop_rows = self._shape_and_stops(shape_id, shapes, stop_locations)
+        stop_points = [(lat, lon) for _, lat, lon in stop_rows]
+        if len(shape_points) < 2:
+            return []
+
+        logger.info(f"Searching the OSM roads for route {shape_id}")
+        if self._road_fetcher is None:
+            self._road_fetcher = roads.RoadFetcher()
+        bbox = roads.bbox_of(shape_points + stop_points, margin_m=200)
+        try:
+            elements = self._road_fetcher.get(bbox)
+        except (overpass.OverpassError, KeyError) as e:
+            logger.warning(f"Could not download the roads for route {shape_id}, no ways: {e}")
+            return []
+
+        projection = roads.Projection(
+            lat0=(bbox[0] + bbox[2]) / 2, lon0=(bbox[1] + bbox[3]) / 2
+        )
+        graph = roads.build_graph(elements, projection)
+        result = pathfinding.match_ways(
+            graph,
+            [projection.xy(*p) for p in shape_points],
+            [projection.xy(*p) for p in stop_points],
+        )
+
+        if result.broken:
+            logger.warning(
+                f"Route {shape_id}: {result.broken} stretch(es) between stops have no "
+                "legal path on the roads, the ways there are missing"
+            )
+        if result.unanchored:
+            logger.info(f"Route {shape_id}: {result.unanchored} stop(s) have no road nearby")
+        if result.partial:
+            logger.warning(
+                f"Route {shape_id}: ways used only in part, they may need splitting: "
+                + ", ".join(map(str, result.partial))
+            )
+        logger.info(f"Found {len(result.ways)} ways for route {shape_id} variant")
+        return result.ways
+
+    def _get_route_ways_valhalla(
         self,
         shape_id: str | int,
         shapes: pl.DataFrame | pl.LazyFrame,
@@ -2112,6 +2317,7 @@ def convert_gtfs_to_osm(
             - route_id_pattern: Regex pattern to filter routes by GTFS route_id (default: None)
             - route_ref_pattern: Regex pattern to filter routes by ref, i.e. route_short_name (default: None)
             - relation_tags: Dict of tags to add to the route and route_master relations (default: None)
+            - way_matcher: "graph" or "valhalla", how the ways of a route are found (default: "graph")
 
     Returns:
         True if conversion was successful
@@ -2138,12 +2344,14 @@ def convert_gtfs_to_osm(
             route_id_pattern=options.get("route_id_pattern"),
             route_ref_pattern=options.get("route_ref_pattern"),
             relation_tags=options.get("relation_tags"),
-            merge_strategy=options.get("merge_strategy", "conflict"),
+            force_conflict=options.get("force_conflict", False),
             tags_only=options.get("tags_only", False),
             overwrite=options.get("overwrite", False),
             jobs=options.get("jobs", 2),
             show_progress=options.get("show_progress", False),
             split=options.get("split"),
+            way_matcher=options.get("way_matcher", "graph"),
+            html_report=bool(options.get("html_report", False)),
         )
 
         logger.debug(f"OSMRelationBuilder options: {builder}")
@@ -2154,6 +2362,14 @@ def convert_gtfs_to_osm(
         # Write to file
         builder.write_to_file(osm_path)
         print_summary(builder.summary())
+
+        if options.get("html_report"):
+            # next to the .osc, same base name: out.osc -> out.html
+            report_path = os.path.splitext(osm_path)[0] + ".html"
+            try:
+                builder.write_html_report(report_path)
+            except Exception as e:  # the report is extra: the .osc is already written
+                logger.warning(f"Could not write the HTML report: {e}")
 
         return True
 

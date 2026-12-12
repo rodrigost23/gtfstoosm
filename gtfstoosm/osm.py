@@ -17,10 +17,18 @@ class OSMElement:
     tags: dict[str, str] = field(default_factory=dict)
     original_tags: dict[str, str] = field(default_factory=dict)
     force_conflict: bool = False
+    # Written as an XML comment before the element, not as a tag (e.g. the feed's name
+    # when the OSM name is kept)
+    xml_comment: str = ""
 
     def is_functionally_changed(self) -> bool:
         """Check if the element has functional changes from its original state."""
         return self.tags != self.original_tags
+
+    def comment_xml(self) -> str:
+        """The XML comment line written before the element, or an empty string."""
+        text = self.xml_comment.replace("--", "- -").strip().rstrip("-")
+        return f"<!-- {text} -->\n" if text else ""
 
     def add_tag(self, key: str, value: str) -> None:
         """Add a tag to the element."""
@@ -46,7 +54,8 @@ class OSMElement:
 
     def get_base_attributes(self) -> str:
         """Get standard OSM XML attributes."""
-        version = "1" if self.force_conflict else self.version
+        # Forcing a conflict: the version before the current one, so it no longer matches
+        version = max(1, self.version - 1) if self.force_conflict else self.version
         attrs = [f'id="{self.id}"', f'version="{version}"']
         if self.changeset:
             attrs.append(f'changeset="{self.changeset}"')
@@ -74,7 +83,7 @@ class OSMNode(OSMElement):
             osm_text += "\n" + self.tags_to_xml() + "\n</node>"
         else:
             osm_text += " />"
-        return osm_text
+        return self.comment_xml() + osm_text
 
 
 @dataclass(slots=True)
@@ -95,7 +104,7 @@ class OSMWay(OSMElement):
         if self.tags:
             osm_text += "\n" + self.tags_to_xml()
         osm_text += "\n</way>"
-        return osm_text
+        return self.comment_xml() + osm_text
 
 
 @dataclass(slots=True)
@@ -149,4 +158,4 @@ class OSMRelation(OSMElement):
         if self.tags:
             osm_text += "\n" + self.tags_to_xml()
 
-        return osm_text + "\n</relation>"
+        return self.comment_xml() + osm_text + "\n</relation>"

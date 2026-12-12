@@ -174,11 +174,11 @@ class TestTaggingAndOutput:
         assert "<nd ref='1'></nd>" in xml and "<nd ref='2'></nd>" in xml
         assert '<tag k="gtfs:stop_id" v="s1"></tag>' in xml
 
-    def test_a_way_without_a_highway_tag_gets_highway_platform_not_bus_stop(self):
-        # highway=bus_stop is for nodes; a platform drawn as a way is highway=platform
+    def test_a_way_without_a_highway_tag_gets_no_highway_tag(self):
+        # highway=bus_stop is for nodes; a platform drawn as a way gets public_transport only
         bare = _way(900, [A, B], {"public_transport": "platform"})
         _, found, _ = _run([bare], _stops(("s1", -22.90003, -43.68, "Santa Cruz")))
-        assert found[0].tags["highway"] == "platform"
+        assert "highway" not in found[0].tags
         assert found[0].tags["bus"] == "yes"
         assert found[0].tags["public_transport"] == "platform"
 
@@ -249,37 +249,43 @@ class TestTaggingAndOutput:
 
 
 class TestGtfsName:
-    """The OSM name is kept; the feed's name stays on record in gtfs:name."""
+    """The OSM name is kept; the feed's name goes in an XML comment, never in a tag."""
 
-    def test_a_different_existing_name_is_kept_and_the_feed_name_recorded(self):
+    def test_a_different_existing_name_is_kept_and_the_feed_name_is_a_comment(self):
         el = _node(1, A[0], A[1], {"highway": "bus_stop", "name": "Ponto do Seu Zé"})
         builder, found, _ = _run([el], _stops(("s1", A[0], A[1], "Rua A")), radius=10.0)
         assert found[0].tags["name"] == "Ponto do Seu Zé"
-        assert found[0].tags["gtfs:name"] == "Rua A"
-        assert found[0] in builder.modified_stops
+        assert "gtfs:name" not in found[0].tags
+        assert found[0].xml_comment == "GTFS name: Rua A"
+        assert found[0].to_xml().startswith("<!-- GTFS name: Rua A -->\n")
 
-    def test_the_same_name_needs_no_gtfs_name(self):
+    def test_the_same_name_has_no_comment(self):
         el = _node(1, A[0], A[1], {"highway": "bus_stop", "name": "Rua A"})
         _, found, _ = _run([el], _stops(("s1", A[0], A[1], "Rua A")), radius=10.0)
-        assert "gtfs:name" not in found[0].tags
+        assert found[0].xml_comment == ""
+        assert "<!--" not in found[0].to_xml()
 
-    def test_a_missing_name_is_filled_in_not_recorded(self):
+    def test_a_missing_name_is_filled_in_without_a_comment(self):
         el = _node(1, A[0], A[1], {"highway": "bus_stop"})
         _, found, _ = _run([el], _stops(("s1", A[0], A[1], "Rua A")), radius=10.0)
-        assert found[0].tags["name"] == "Rua A" and "gtfs:name" not in found[0].tags
+        assert found[0].tags["name"] == "Rua A"
+        assert found[0].xml_comment == ""
 
-    def test_it_is_updated_when_the_feed_name_changes(self):
+    def test_a_stale_gtfs_name_tag_is_left_alone(self):
         el = _node(1, A[0], A[1], {"highway": "bus_stop", "name": "X", "gtfs:name": "Old"})
         _, found, _ = _run([el], _stops(("s1", A[0], A[1], "New")), radius=10.0)
-        assert found[0].tags["gtfs:name"] == "New"
+        assert found[0].tags["gtfs:name"] == "Old"
+        assert found[0].xml_comment == "GTFS name: New"
 
-    def test_a_name_with_xml_characters_is_escaped_and_not_rewritten_each_run(self):
-        el = _node(1, A[0], A[1], {"highway": "bus_stop", "name": "X", "gtfs:name": "A & B"})
-        builder, found, _ = _run([el], _stops(("s1", A[0], A[1], "A & B")), radius=10.0)
-        assert found[0].tags["gtfs:name"] == "A & B"  # already there: left as it is
-        el = _node(2, A[0], A[1], {"highway": "bus_stop", "name": "X"})
+    def test_xml_characters_stay_as_text_in_the_comment(self):
+        el = _node(1, A[0], A[1], {"highway": "bus_stop", "name": "X"})
         _, found, _ = _run([el], _stops(("s1", A[0], A[1], "A & B")), radius=10.0)
-        assert found[0].tags["gtfs:name"] == "A &amp; B"
+        assert found[0].to_xml().startswith("<!-- GTFS name: A & B -->\n")
+
+    def test_a_double_dash_in_the_feed_name_cannot_break_the_comment(self):
+        el = _node(1, A[0], A[1], {"highway": "bus_stop", "name": "X"})
+        _, found, _ = _run([el], _stops(("s1", A[0], A[1], "A -- B")), radius=10.0)
+        assert found[0].to_xml().startswith("<!-- GTFS name: A - - B -->\n")
 
 
 class TestStopPositions:

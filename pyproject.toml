@@ -10,10 +10,12 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "atlus>=1.0.0",
+    "networkx>=3.2",
     "polars>=1.32.0",
     "pydantic>=2.11.7",
     "requests>=2.28.0",
     "rich>=13",
+    "shapely>=2.0",
 ]
 
 [project.scripts]
